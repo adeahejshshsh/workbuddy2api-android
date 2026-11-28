@@ -1034,6 +1034,17 @@ function renderAccounts(list) {
           (s.disabled_reason ? ' · ' + esc(s.disabled_reason) : '') + '</div>'
       : (s.reason ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' + esc(s.reason) + '</div>' : '');
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now());
+    // 不可续期（issue #296）：上游已判死 refresh token，access token 一到期就再没有
+    // 自动续期路径。与冷却/限流不同，它等不回来——必须在那天之前手工重登，所以要把
+    // 到期倒计时直接写在行里，而不是让人自己去翻 auths 里的 JWT。
+    const renewNote = s.renew_dead
+      ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' +
+        '<span class="tag bad" style="margin-right:6px">不可续期</span>' +
+        (s.access_expires
+          ? esc(pkExpiryText(new Date(s.access_expires).getTime())) + '后断服务，需重新登录'
+          : 'access token 到期即断服务，需重新登录') +
+        '</div>'
+      : '';
     // 缺 uid 时兜底（报告 #15）：任一元素没有 uid（快照占位、字段裁剪、旧缓存）会抛
     // TypeError，map 中断 → 整张账号表只剩骨架。
     const uidText = String(s.uid == null ? '' : s.uid);
@@ -1085,7 +1096,7 @@ function renderAccounts(list) {
         '<button class="xs remark-btn" data-uid="' + esc(s.uid) + '" data-remark="' + esc(s.remark || '') + '" style="margin-top:3px">备注</button></td>' +
       // data-label：窄屏把行渲染成卡片时，靠它显示「状态 / 积分 / …」标签
       // （thead 在卡片模式里是隐藏的）。
-      '<td data-label="状态">' + tag + note + rateLimits + '</td>' +
+      '<td data-label="状态">' + tag + note + rateLimits + renewNote + '</td>' +
       '<td class="cred" data-label="积分" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num" data-label="成功 / 失败">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num" data-label="在途">' + (s.in_flight || 0) + '</td>' +

@@ -63,17 +63,49 @@ func (p *Pool) NoteSessionDeadWith(uid, reason string) bool {
 	return true
 }
 
+// accessExpiry 账号 access token 的到期时刻（零值 = 未知）。
+//
+// 与 RenewDead 配对用：refresh 已判死时，这个时刻就是断服时刻，面板据此倒计时——
+// 「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种完全不同的决策（issue #296）。
+func accessExpiry(e *entry) time.Time {
+	if e.a == nil || e.a.ExpiresAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(e.a.ExpiresAt, 0)
+}
+
+// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」。
+//
+// 只做标记，不改选号/罚号口径：这种号 chat 仍 200，禁用它等于自己先断服（issue #83）；
+// 但面板必须能把它和「冷却/限流」分开——前者等一等会自己好，后者等不到，只能在那天
+// 之前重新登录（issue #296）。清零点与 sessionDeadFails 相同：refresh 成功或人工复活。
+func (p *Pool) MarkRenewDead(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+		e.renewDead = true
+		p.dirty.Store(true) // 落盘：重启后仍要知道这个号已不可续期，否则面板又显示「能自动续」
+	}
+}
+
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
 // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.sessionDeadFails != 0 {
-		e.sessionDeadFails = 0
-		// 清零点落盘：不置脏时重启会复活旧计数 —— 刚被 refresh 证明存活的账号
-		// 带着旧计数回来，下一次失败直接被推到阈值禁用（误杀）。
-		// 非零守卫避免每次成功都无谓置脏。
-		p.dirty.Store(true)
+	if e, ok := p.byUID[uid]; ok {
+		if e.sessionDeadFails != 0 {
+			e.sessionDeadFails = 0
+			// 清零点落盘：不置脏时重启会复活旧计数 —— 刚被 refresh 证明存活的账号
+			// 带着旧计数回来，下一次失败直接被推到阈值禁用（误杀）。
+			// 非零守卫避免每次成功都无谓置脏。
+			p.dirty.Store(true)
+		}
+		// 走到这里说明 refresh 刚刚成功 ⇒ 续期链路又通了，「不可续期」标记必须撤掉。
+		if e.renewDead {
+			e.renewDead = false
+			p.dirty.Store(true)
+		}
 	}
 }
 
@@ -825,6 +857,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		DisabledAt: disabledAtRFC3339(e),
 		// 12153/网关 401 的连击进度：0 时省略（omitempty），非 0 就是「离禁用还差几次」。
 		SessionDeadFails: e.sessionDeadFails,
+		RenewDead:        e.renewDead,
+		AccessExpires:    accessExpiry(e),
 		NeedAuth:         e.needAuth,
 		APIKey:           e.a != nil && e.a.IsAPIKey(),
 		Paused:           e.paused,
