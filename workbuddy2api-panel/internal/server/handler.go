@@ -25,6 +25,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/ratelimit"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -76,6 +77,11 @@ type Config struct {
 	// 前缀均可），value = 6004 限流时改用的等价模型。空/nil = 不降级（老行为）。
 	// 只对 6004 模型级限流生效；降级不写持久状态，冷却到期自动回原模型。
 	ModelFallback func() map[string]string
+	// ModelLimits 模型限流映射 tracker（可选；nil = 未启用，全部判定与降级链跳过，
+	// 老行为逐字节不变）。与面板注入的是同一个实例：本地强制用的策略就是面板上
+	// 那份，否则会出现「面板显示超额、请求照样放行」。
+	ModelLimits *ratelimit.Tracker
+
 	// IPBlacklist 入站 IP 黑名单原始条目（config security.ip_blacklist，issue #244；
 	// Live 为 nil 的裸用/测试路径经 loadLive() 归一化后使用）。
 	IPBlacklist []string
@@ -790,6 +796,13 @@ var dynamicModelsCache struct {
 	fetched  time.Time // 最近一次成功拉取时间
 	lastFail time.Time // 最近一次拉取失败时间（负缓存）
 }
+
+// modelLimitDegradeHops 本地配额降级最多连降几级。
+//
+// 三级足够覆盖「A 配额用尽 → B 也用尽 → C 还有余量」这种常见形态，又不至于让一次
+// 请求连改三次模型把请求体里的顶层 model 改得面目全非。链上真正的模型由策略链决定
+// （人工链 > pool.model_fallback > 自动链），这里只限制「一路降到底」的深度。
+const modelLimitDegradeHops = 3
 
 const (
 	// dynamicModelsTTL 模型目录缓存时长。曾是 1h；缩到 10min 对齐「面板实时、
@@ -1941,6 +1954,45 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < h.cfg.MaxRotate+silentBudget; i++ {
 		if stopRotate {
 			break
+		}
+		// 模型限流映射的本地强制（model limits）：在**选号之前**按 (域, 模型) 的配额
+		// 判一次，该拦就拦、该降就降。
+		//
+		// 为什么不等到撞上游再靠 6004 兜底：本地已经知道超额时还发出去，白烧一次上游
+		// 调用，还可能把账号推进冷却，反而更慢更贵。tracker 为 nil（未装配）时整段跳过，
+		// 未启用该功能时行为逐字节不变。
+		if tr := h.cfg.ModelLimits; tr != nil {
+			// 连降：降到一个**自己也超额**的目标等于没解决问题，所以每降一级就地重判。
+			// 上限 modelLimitDegradeHops 级：三级足够覆盖「A 用尽 → B 也用尽 → C 有余量」，
+			// 又不至于把请求体里的顶层 model 改得面目全非。
+			var d ratelimit.Decision
+			for hop := 0; hop < modelLimitDegradeHops; hop++ {
+				d = tr.Decide(realm, curModel)
+				if d.Action == "" || d.Action != ratelimit.ActionDegrade ||
+					d.Target == "" || fallbackTried[d.Target] {
+					break
+				}
+				log.Printf("model limit degrade: %s -> %s (realm %s): %s",
+					logModel(curModel), logModel(d.Target), realm, d.Reason)
+				applyFallback(d.Target)  // 只改 curModel，bareModel 保持原模型
+				d = ratelimit.Decision{} // 降级成功：下一轮重新判，直到放行或降无可降
+			}
+			// 走到这里还有 action：只可能是 hold，或「降无可降」（链上目标为空/已试过）。
+			// 两者同路 —— 把用户硬送到一个已知超额或不存在的地方没有意义。
+			if d.Action != "" {
+				msg := fmt.Sprintf("model %s hit its token/credit quota on realm %s", curModel, realm)
+				if d.Reason != "" {
+					msg = fmt.Sprintf("model %s hit its token/credit quota on realm %s: %s", curModel, realm, d.Reason)
+				}
+				// Retry-After：给客户端「窗口最早什么时候翻篇」的近似提示。不给重试
+				// 时刻的 429 只会让客户端按指数退避空转。
+				if d.RetryAfterSec > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSec))
+				}
+				writeOpenAIErrorHint(w, http.StatusTooManyRequests, "model_limit_hold", msg,
+					"this is a local quota policy, not an upstream rate limit: retrying the same model keeps failing until the window rolls over; pick another model or ask the operator to raise the quota")
+				return
+			}
 		}
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth

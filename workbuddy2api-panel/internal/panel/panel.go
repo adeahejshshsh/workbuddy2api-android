@@ -34,6 +34,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/proxypool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/ratelimit"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -114,6 +115,9 @@ type Config struct {
 	// 面板据它在限流提示里标注「已路由至 X」—— 否则用户看到「v4.1 限流」
 	// 会以为服务断了，实际请求已被自动改道到等价模型继续服务。
 	ModelFallback func() map[string]string
+	// ModelLimits 模型限流映射 tracker（internal/ratelimit 的唯一实例，与网关共用）。
+	// nil = 未启用：页面回 503「模型限流映射未启用」，请求路径不做本地判定。
+	ModelLimits *ratelimit.Tracker
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -458,6 +462,10 @@ func (p *Panel) routes() {
 	p.route("GET /panel/api/accounts/reload", p.reloadStatus)
 	// 错误观测：把日志环里的 WARN/ERR 按「账号 × 错误类型」聚合（见 errors.go）。
 	// 与日志同源、零新增存储——原始日志里几十行同质 WARN，人眼抓不到真正重要的差异。
+	p.route("GET /panel/api/model_limits", p.modelLimits)
+	p.route("POST /panel/api/model_limits/policy", p.modelLimitsPolicy)
+	p.route("POST /panel/api/model_limits/preview", p.modelLimitsPreview)
+	p.route("POST /panel/api/model_limits/export", p.modelLimitsExport)
 	p.route("GET /panel/api/error_summary", p.errorSummary)
 	p.route("GET /panel/api/request_metrics", p.requestMetrics)
 	p.route("GET /panel/api/request_logs", p.requestLogs)

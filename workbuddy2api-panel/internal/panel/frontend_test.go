@@ -849,9 +849,118 @@ func TestIndexHTMLConfigInputsUnique(t *testing.T) {
 // 为什么需要：元素缺失时 $('x').innerHTML = ... 抛 TypeError，而 loadLogs 这类函数把它吞在
 // try/catch 里 —— 症状是整块视图静默空白（运行日志在合并 PR #87 时就丢过一次），
 // 而所有 Go 测试与 JS 语法检查全绿。
-// 上游 2026-11-27 批次的前端用例（到期分布展开 / 任务进度标签 / Token 时序图例）
-// 依赖 app.js、index.html 侧的对应渲染函数，而本仓面板 UI 是自研改造版、这两份前端
-// 资源未随该批次合入 —— 用例留下只会常红。前端对齐后按原样恢复（见 CHANGELOG）。
+// 到期分布每行是 <details>：summary 里仍是色条 + 该日合计，展开后逐段给出
+// 账号 / 来源 / 金额 / 到期时间（issue #294：段宽接近时肉眼分不出 27 和 30）。
+func TestAppJSExpiryRowsExpandToAmounts(t *testing.T) {
+	nodeBin(t)
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const PK_ACCOUNT_COLORS');
+// 切片终点取 renderPackages：本仓的 pkDetailCompare 排在 renderExpiryDistribution
+// **之前**（渲染入口集中在 pk* 区块末尾），用上游的 pkDetailCompare 当终点会把
+// 被测函数切在区间外，harness 直接 ReferenceError。
+const end = src.indexOf('function renderPackages');
+if (start < 0 || end < start) throw new Error('expiry render functions not found');
+const host = { innerHTML: '' };
+const ctx = {
+  Date, Math, Number, String, Map, Array, Object, isFinite,
+  $: () => host,
+  esc: s => String(s),
+  fmtTok: n => String(n),
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nthis.renderExpiryDistribution = renderExpiryDistribution;', ctx);
+const day = 86400000, now = 100000;
+ctx.renderExpiryDistribution([
+  { uid: 'a', nickname: 'acct-a', remain: 100, packages: [
+    { name: 'soon-a', remain: 30, expires_at: now + day },
+    { name: 'later', remain: 70, expires_at: now + 7 * day },
+  ] },
+  { uid: 'b', nickname: 'acct-b', remain: 55, packages: [
+    { name: 'soon-b', remain: 20, expires_at: now + day },
+  ] },
+], now);
+const html = host.innerHTML;
+process.stdout.write(JSON.stringify({
+  rows: (html.match(/<details class="pk-expiry-row">/g) || []).length,
+  summaries: (html.match(/<\/summary>/g) || []).length,
+  details: (html.match(/class="pk-expiry-detail"/g) || []).length,
+  lines: (html.match(/<div><i style="background:[^"]+"><\/i><b>/g) || []).length,
+  amounts: ['<b>30</b>', '<b>20</b>', '<b>70</b>'].filter(s => html.includes(s)).length,
+  names: ['acct-a', 'acct-b'].filter(s => html.includes(s)).length,
+  totalStillThere: html.includes('<b>50</b>') && html.includes('<b>70</b>'),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "expiry-rows-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := nodeCmd(f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expiry rows node test failed: %v\n%s", err, out)
+	}
+	const want = `{"rows":2,"summaries":2,"details":2,"lines":3,"amounts":3,"names":2,"totalStillThere":true}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("expiry rows=%s want %s", out, want)
+	}
+}
+
+// 为什么需要：合并上游 PR #87 时，排版重构版的图例（prompt/completion·均值）与 fork
+// 的图例（prompt/completion/缓存命中率）两条被同时留下 —— 同一张图上并排两套重复条目，
+// 用户读到「prompt completion 缓存命中率」和「prompt completion 均值」两种口径，无从
+// 判断该信哪个。图例是纯静态 HTML：Go 测试与 JS 语法检查全绿，浏览器也不报错，回归
+// 只能靠这条断言拦。
+func TestUsageChartSingleLegend(t *testing.T) {
+	html, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(html)
+	// 定位「Token 时序」那张图的卡头：页面上有多个 .uschart-hd（余额趋势也用同一套样式），
+	// 只按 class 找会命中第一个（余额水位），导致图例断言永远看到 0 项 ——
+	// 20261021 把「余额趋势」视图插到它前面时即踩到。改用「Token 时序」这个标签文本锚定。
+	start := strings.Index(body, `class="uschart-hd">`)
+	if start < 0 {
+		t.Fatal("index.html 里没有 uschart-hd 卡头")
+	}
+	// 从每个 uschart-hd 开始找，选取其片段里含「Token 时序」的那个
+	for {
+		end := strings.Index(body[start:], "</div>")
+		if end < 0 {
+			t.Fatal("uschart-hd 卡头没有闭合的 </div>")
+		}
+		if strings.Contains(body[start:start+end], "Token 时序") {
+			hd := body[start : start+end]
+			if n := strings.Count(hd, `class="legend"`); n != 1 {
+				t.Errorf("Token 时序卡头应只有 1 条图例，实际 %d 条（重复图例=同一张图两种口径）", n)
+			}
+			for _, item := range []string{"prompt", "completion", "缓存命中率", "均值"} {
+				if n := strings.Count(hd, item); n != 1 {
+					t.Errorf("图例项 %q 在卡头出现 %d 次，应为 1 次", item, n)
+				}
+			}
+			return
+		}
+		next := strings.Index(body[start+1:], `class="uschart-hd">`)
+		if next < 0 {
+			t.Fatal("未找到「Token 时序」卡头")
+		}
+		start = start + 1 + next
+	}
+}
+
+// TestAppJSCollectConfigClearable 钉住 collectConfig 的空串语义（吸收上游 10e17ef）。
+//
+// 覆盖型字段（user_agent / prompt_file）空串必须照发：漏发会让面板显示"已保存"
+// 而 config.json 里的值没变（issue #102 附带发现 2）。
+//
+// 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
+// 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
 
 func TestAppJSIdsExistInHTML(t *testing.T) {
 	app, err := os.ReadFile("app.js")
