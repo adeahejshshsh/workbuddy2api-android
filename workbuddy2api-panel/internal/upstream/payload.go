@@ -105,7 +105,7 @@ func prepareBodyOptFull(src []byte, sanitize bool, efforts map[string][]string, 
 	normalizeRoles(obj)
 	normalizeImageURL(obj)
 	normalizeStop(obj)
-	// tool 配对四步（见 tool_pairing.go）：先重排早到结果，再合并，再重排插入物，最后清孤儿。
+	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果，再重排插入物，最后清孤儿。
 	// 所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求通过」的
 	// 安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，
 	// 必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）同样判
