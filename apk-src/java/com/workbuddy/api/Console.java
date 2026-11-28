@@ -34,7 +34,8 @@ import java.util.List;
  *   ScreenAccounts 账号池与账号动作     ScreenOverview 概览（指标/错误汇总）
  *   ScreenUsage    用量（区间/账号/模型）ScreenModels   模型与档位
  *   ScreenData     积分构成/余额趋势/券码 ScreenTasks    队列/作业
- *   ScreenLogs     运行日志/请求日志      ScreenSettings 设置
+ *   ScreenModelLimits 模型限流映射        ScreenLogs     运行日志/请求日志
+ *   ScreenSettings 设置
  *   ScreenMore     更多入口 + 网关与保活
  *
  * 本文件只做：导航、页面切换、共享的滚动容器/图标按钮、概览数据轮询。
@@ -60,6 +61,7 @@ final class Console {
     private ScreenOverview overview;
     private ScreenUsage usage;
     private ScreenModels models;
+    private ScreenModelLimits limits;
     private ScreenData data;
     private ScreenTasks tasks;
     private ScreenLogs logs;
@@ -158,6 +160,7 @@ final class Console {
         overview = new ScreenOverview(this);
         usage = new ScreenUsage(this);
         models = new ScreenModels(this);
+        limits = new ScreenModelLimits(this);
         data = new ScreenData(this);
         tasks = new ScreenTasks(this);
         logs = new ScreenLogs(this);
@@ -237,6 +240,7 @@ final class Console {
         else if ("more".equals(id)) more.render();
         else if ("usage".equals(id)) usage.render();
         else if ("models".equals(id)) models.render();
+        else if ("modellimits".equals(id)) limits.render();
         else if ("tasks".equals(id)) tasks.render();
         else if ("settings".equals(id)) settings.render();
         else if ("gateway".equals(id)) more.renderGatewayPage();
