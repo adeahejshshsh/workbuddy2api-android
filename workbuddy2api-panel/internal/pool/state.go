@@ -831,6 +831,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 普通软冷却（无模型级表）/硬冷却不产生台账（零回归）。
 		RateLimitedModels:  p.rateLimitedModelsLocked(e, now),
 		Realm:              e.a.Realm(),
+		// Domain 凭证签发主机（上游 #296）：清退/迁移时按「同一签发方」分组处置，
+		// 比按 realm 分组更细——同 realm 下 CN 与 global 号的续期策略并不一样。
+		Domain:             e.a.Domain,
 		Enterprise:         e.a.IsEnterprise(),
 		EnterpriseOverride: e.a.EnterpriseOverride,
 		Remark:             e.remark,
