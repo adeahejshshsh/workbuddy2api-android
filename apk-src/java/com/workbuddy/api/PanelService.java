@@ -123,6 +123,31 @@ final class PanelService {
         boolean hasPromo() { return promoCredits > 0 && promoCredits < credits; }
     }
 
+    /**
+     * 模型限流映射的一行（GET /panel/api/model_limits 的 view.rows）。
+     *
+     * 壳侧只取「看板需要的十几项」：口径、配额、已用、剩余、状态、降级链。
+     * 数字一律用后端算好的（页面与请求路径读同一份口径），壳里不做任何额度算术。
+     */
+    static final class LimitRow {
+        String realm = "", model = "", fullName = "", rate = "", source = "", onHit = "";
+        String limitState = "", chainSource = "", quotaResetAt = "", note = "";
+        long windowSec, quotaTokens, usedTokens, remainTokens;
+        double quotaCredits, usedCredits, remainCredits, pct, creditPct;
+        int routableAccounts, limitedAccounts, retryAfterSec;
+        boolean inferred, zeroRate, degrading;
+        final List<String> chain = new ArrayList<String>();
+
+        boolean tight() {
+            return "tight".equals(limitState) || "over".equals(limitState) || pct >= 0.8 || creditPct >= 0.8;
+        }
+        String realmLabel() {
+            if ("cn".equals(realm)) return "国内版";
+            if ("global".equals(realm)) return "国际版";
+            return realm;
+        }
+    }
+
     static final class Queue {
         boolean running, started;
         int total, conc;
@@ -403,6 +428,81 @@ final class PanelService {
                     mi.tools = m.optBoolean("supports_tool_call");
                     out.add(mi);
                 }
+                cb.ok(out);
+            }
+            public void fail(String msg) { cb.fail(msg); }
+        });
+    }
+
+    /**
+     * 模型限流映射：GET /panel/api/model_limits。
+     *
+     * tracker 未装配时后端回 503「模型限流映射未启用」—— 这个文案要原样透给用户，
+     * 不能用空列表糊弄（空列表会被读成「额度全用光了」，与事实完全相反）。
+     */
+    void modelLimits(final Cb<List<LimitRow>> cb) {
+        PanelApi.get(ctx, "/panel/api/model_limits", new PanelApi.Cb() {
+            public void ok(JSONObject o) {
+                List<LimitRow> out = new ArrayList<LimitRow>();
+                JSONObject view = o.optJSONObject("view");
+                JSONArray rows = view == null ? null : view.optJSONArray("rows");
+                for (int i = 0; rows != null && i < rows.length(); i++) {
+                    JSONObject r = rows.optJSONObject(i);
+                    if (r == null) continue;
+                    LimitRow x = new LimitRow();
+                    x.realm = r.optString("realm");
+                    x.model = r.optString("model");
+                    x.fullName = r.optString("full_name", x.model);
+                    x.rate = r.optString("rate");
+                    x.source = r.optString("source");
+                    x.onHit = r.optString("on_hit");
+                    x.limitState = r.optString("limit_state");
+                    x.chainSource = r.optString("chain_source");
+                    x.quotaResetAt = r.optString("quota_reset_at");
+                    x.note = r.optString("note");
+                    x.zeroRate = r.optBoolean("zero_rate");
+                    x.degrading = r.optBoolean("degrading");
+                    x.routableAccounts = r.optInt("routable_accounts");
+                    x.limitedAccounts = r.optInt("limited_accounts");
+                    x.retryAfterSec = r.optInt("retry_after_sec");
+                    JSONObject q = r.optJSONObject("quota");
+                    if (q != null) {
+                        x.windowSec = q.optLong("window_sec");
+                        x.quotaTokens = q.optLong("token_per_pool");
+                        x.quotaCredits = q.optDouble("credit_per_pool", 0);
+                        x.inferred = q.optBoolean("inferred");
+                    }
+                    JSONObject p = r.optJSONObject("pool");
+                    if (p != null) {
+                        x.quotaTokens = p.optLong("quota_tokens", x.quotaTokens);
+                        x.usedTokens = p.optLong("used_tokens");
+                        x.remainTokens = p.optLong("remaining_tokens");
+                        x.pct = p.optDouble("pct", 0);
+                        x.quotaCredits = p.optDouble("quota_credits", x.quotaCredits);
+                        x.usedCredits = p.optDouble("used_credits", 0);
+                        x.remainCredits = p.optDouble("remaining_credits", 0);
+                        x.creditPct = p.optDouble("credit_pct", 0);
+                    }
+                    JSONArray ch = r.optJSONArray("chain");
+                    for (int k = 0; ch != null && k < ch.length(); k++) {
+                        JSONObject st = ch.optJSONObject(k);
+                        if (st == null) continue;
+                        String nm = st.optString("model");
+                        if (st.optBoolean("zero_rate")) nm += "(免费)";
+                        x.chain.add(nm);
+                    }
+                    out.add(x);
+                }
+                // 与网页一致：池级已用额度降序（先看谁在烧钱），同已用按剩余升序。
+                java.util.Collections.sort(out, new java.util.Comparator<LimitRow>() {
+                    public int compare(LimitRow a, LimitRow b) {
+                        int c = Double.compare(b.usedCredits, a.usedCredits);
+                        if (c != 0) return c;
+                        c = Long.compare(a.remainTokens, b.remainTokens);
+                        if (c != 0) return c;
+                        return a.fullName.compareTo(b.fullName);
+                    }
+                });
                 cb.ok(out);
             }
             public void fail(String msg) { cb.fail(msg); }

@@ -68,6 +68,10 @@ final class ScreenMore {
             public void run() { open("models"); }
         }));
         nav.addView(Theme.divider(a));
+        nav.addView(entry("模型限流映射", "每个模型还剩多少额度、吃紧时降到哪", new Runnable() {
+            public void run() { open("modellimits"); }
+        }));
+        nav.addView(Theme.divider(a));
         nav.addView(entry("任务队列", "队列进度与作业历史", new Runnable() {
             public void run() { open("tasks"); }
         }));
