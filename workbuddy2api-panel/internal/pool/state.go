@@ -835,6 +835,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 比按 realm 分组更细——同 realm 下 CN 与 global 号的续期策略并不一样。
 		Domain:             e.a.Domain,
 		Enterprise:         e.a.IsEnterprise(),
+		EnterpriseSession:  e.a.IsEnterpriseToken(),
 		EnterpriseOverride: e.a.EnterpriseOverride,
 		Remark:             e.remark,
 		Group:              e.group,

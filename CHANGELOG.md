@@ -2,6 +2,46 @@
 
 ## 未发布
 
+### 修复：大陆号点任务被判「企业版」——真因是令牌来自企业切换会话
+
+上一版把原因归到「国际区只读」是错的（用户点的是**大陆号**）。用 root 读设备上
+运行实例的 auth 文件、解出 JWT payload 后看到真正的原因：
+
+```
+workbuddy-3c4a4fb6-…  realm=cn  enterpriseId=""  enterprise_override=personal
+                       token_source="enterprise_switch"
+workbuddy-79d733eb-…  realm=cn  enterpriseId=""  enterprise_override=personal
+                       token_source="enterprise_switch"
+```
+
+即：账号**定性**是个人版（人也确认过），但**登录令牌本身来自企业切换会话**。
+上游按令牌判会话类型，这类令牌打成长/签到端点必然 `400 code 10001`
+「企业账号不支持该操作」或被静默丢弃。
+
+而 `IsEnterpriseSession()` 里 `enterprise_override=personal` 会**提前 return false**，
+于是接口一路放行：任务查询回 200、`capabilities` 三项全 true，用户点下去才被上游拒。
+看到的那句「企业版」是上游原文，而他此前明明改过定性 —— 所以怎么都对不上。
+
+改法（后端）：
+
+- 新增 `Status.EnterpriseSession`（`enterprise_session`），由 `Auth.IsEnterpriseToken()`
+  填充：**令牌来源**单独一维透出，与账号定性（`enterprise`）分开。两者处置方向完全不同
+  —— 定性错了去改「类型」，令牌是企业的只能重新登录。
+- `accountTasks`：企业切换会话的号**查询照常放行**（只读 schema，能看到有哪些任务），
+  但 `accept / claim / automate` 一律置 false，并附一句说得清的 `message`
+  （「令牌来自企业切换会话…面板上把账号定性改成个人版改变不了这一点…请重新登录拿个人
+  会话令牌」）。国际区与企业会话两种只读各有各的原因，文案不合并。
+- `taskcenter` 的开学期券判定顺序调整：企业会话排在「无个人身份」
+  （`!SupportsPersonalEndpoints`）之前，否则 override=personal 的号又被说成企业版。
+
+改法（前端 / 壳侧）：
+
+- 网页面板与原生壳的账号行都加 **「企业会话」标签**（与「企业版」「国际版」「API Key」
+  并列），悬停/点开能看到完整解释。
+- 原生壳：签到按钮排除 `enterpriseSession`（打过去必败）；任务按钮**保留**（点进去读原因，
+  按钮消失只会让人以为功能丢了）。
+- 原生壳任务弹窗的原因卡片新增「企业切换会话」一类，指引改成「重新登录个人会话」。
+
 ### 修复：壳侧把「国际区只读」显示得像「被判成企业版」
 
 症状：原生壳点「任务」时被告知不能自动执行，措辞里带「企业版」，看起来像账号被误判；
