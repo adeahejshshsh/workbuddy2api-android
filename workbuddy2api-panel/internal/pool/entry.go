@@ -129,6 +129,13 @@ type Status struct {
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
 	Enterprise bool `json:"enterprise,omitempty"`
+	// EnterpriseSession 令牌本身来自企业切换会话（token_source=enterprise_switch）。
+	//
+	// 与 Enterprise（账号**定性**）分开：定性可以由人改（enterprise_override），
+	// 令牌来源改不了——上游按令牌判，这类号打成长/签到端点必然 400 code 10001
+	// 「企业账号不支持该操作」或被静默丢弃。面板两种都要能看见，处置方向完全不同：
+	// 定性错了去改「类型」，令牌是企业的只能重新登录。
+	EnterpriseSession bool `json:"enterprise_session,omitempty"`
 	// EnterpriseOverride 人工覆盖值（"" / enterprise / personal）；面板据此显示
 	// 「自动判定 / 强制企业 / 强制个人」，避免用户看不出当前是哪种。
 	EnterpriseOverride string `json:"enterprise_override,omitempty"`

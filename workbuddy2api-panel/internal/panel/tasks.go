@@ -29,6 +29,20 @@ func (p *Panel) accountByUID(w http.ResponseWriter, uid string) *auth.Auth {
 // growthNotApplicableMsg 无个人成长体系（企业版 / 静态 API Key）时对任务类入口的统一答复。
 const growthNotApplicableMsg = "该账号没有个人账号身份（企业版 / 静态 API Key）：签到、成长任务、连登、旅行对其不适用"
 
+// growthEnterpriseSwitchMsg 令牌来自企业切换会话时的答复。
+//
+// 为什么要和上面那条分开：`enterprise_override=personal` 只改**我们**的判定
+// （IsEnterpriseSession 里 override 会短路），**改不了上游**——上游按令牌里的
+// token_source 判会话类型，企业切换会话打成长端点必然 400 code 10001
+// 「企业账号不支持该操作」，或被静默丢弃（进度不动）。
+//
+// 此前这类号走的是 growthNotApplicableMsg 之后的放行分支：接口回 200 + 能力全开，
+// 用户点下去才被上游拒，看到的是带「企业版」的原文 —— 于是他既不知道自己被拦在
+// 哪一层，也不知道「我明明改过定性了」。这里给的是可执行动作：重新登录。
+const growthEnterpriseSwitchMsg = "该账号的登录令牌来自企业切换会话（token_source=enterprise_switch）：" +
+	"上游按令牌判定，面板上把账号定性改成「个人版」改变不了这一点。" +
+	"要用签到 / 成长任务，请退出后重新登录拿个人会话令牌"
+
 // accountByUIDForGrowth 取账号并校验其具备个人成长体系。
 // 企业版与静态 API Key 在上游都没有这套体系（前者 400/403，后者根本没身份），
 // 直接 400 讲清楚，避免面板空发一串注定失败的请求。
@@ -61,9 +75,20 @@ func (p *Panel) accountTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	global := a.IsGlobal()
+	// 令牌来自企业切换会话（token_source=enterprise_switch）：这是**上游按令牌判**的硬事实，
+	// 面板上把账号定性改成「个人版」改不了它（IsEnterpriseSession 里 override 的短路只作用于
+	// 我们自己的判定）。查询是只读 schema，放行让用户能看到有哪些任务；但接单/领奖/自动
+	// 一律关掉——上游对动作类必然 400 code 10001「企业账号不支持该操作」，或返回 200 却静默
+	// 丢弃（进度不动）。此前三者都放开，用户点下去才被上游拒，看到的是带「企业版」的原文，
+	// 既不知道卡在哪一层，也不知道「我明明改过定性了」。
+	entSwitch := a.IsEnterpriseToken()
 	capabilities := map[string]bool{"accept": true, "claim": true, "automate": true}
-	if global {
+	if global || entSwitch {
 		capabilities["accept"], capabilities["claim"], capabilities["automate"] = false, false, false
+	}
+	notApplicableMsg := ""
+	if entSwitch {
+		notApplicableMsg = growthEnterpriseSwitchMsg
 	}
 	tasks, err := p.cfg.Upstream.ListTasks(a)
 	if err != nil {
@@ -100,7 +125,12 @@ func (p *Panel) accountTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp := map[string]any{"ok": true, "realm": a.Realm(), "capabilities": capabilities, "tasks": tasks}
-	if global {
+	// 两种「只读」各有各的原因，顺序：企业切换会话（令牌层）先于国际区（区域层）。
+	// 混成一句话会让两种完全不同的处置方向（重登 / 等不了）看起来是同一件事。
+	switch {
+	case notApplicableMsg != "":
+		resp["message"] = notApplicableMsg
+	case global:
 		resp["message"] = globalTaskWriteMessage
 	}
 	writeJSON(w, http.StatusOK, resp)

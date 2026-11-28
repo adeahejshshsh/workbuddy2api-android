@@ -53,6 +53,8 @@ final class PanelService {
         long earliestRemaining, creditsExpiring;
         int success, errTotal, inFlight;
         boolean cooling, disabled, paused, enterprise, apiKey;
+        /** 令牌来自企业切换会话（token_source=enterprise_switch）：改定性改不了它。 */
+        boolean enterpriseSession;
         String disabledReason = "";
         String statusText() {
             if (disabled) return "已禁用";
@@ -300,6 +302,7 @@ final class PanelService {
                     a.inFlight = s.optInt("in_flight");
                     a.cooling = s.optBoolean("cooling"); a.disabled = s.optBoolean("disabled");
                     a.paused = s.optBoolean("paused"); a.enterprise = s.optBoolean("enterprise");
+                    a.enterpriseSession = s.optBoolean("enterprise_session");
                     a.apiKey = s.optBoolean("api_key");
                     a.disabledReason = s.optString("disabled_reason");
                     v.accounts.add(a);
