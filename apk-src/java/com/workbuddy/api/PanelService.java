@@ -60,6 +60,14 @@ final class PanelService {
             if (cooling) return "冷却中";
             return "可用";
         }
+        /**
+         * 国际版账号（realm=global）。与网页的 `s.realm === 'global'` 同一口径。
+         *
+         * 为什么单列一个方法而不是各处比字符串：国际区有多处**独立**的「不适用」——
+         * 没有 daily-checkin 端点、任务只读、成长任务体系不开放。散着比字符串迟早漏一处，
+         * 而漏掉的地方长出来的就是「点了必然失败」的按钮。
+         */
+        boolean isGlobal() { return "global".equals(realm); }
     }
 
     static final class Overview {

@@ -219,7 +219,11 @@ final class ScreenTasks {
     private void showAccountTasks(final String uid, final PanelService.TasksView v) {
         LinearLayout col = Theme.column(a);
         if (!v.message.isEmpty()) {
-            col.addView(Theme.text(a, v.message, 12f, Theme.WARN, 0));
+            // 后端 message 是「为什么这些动作做不了」的**唯一权威答复**（国际区只读 /
+            // 企业版无个人体系 / 令牌是企业切换会话）。此前只当一行 12sp 小字塞在顶部，
+            // 用户点「一键完成」没按钮就以为是 bug，而且容易把不同原因读成同一个
+            // —— 所以这里做成一块带原因标题的卡片，并明确说出「这是哪一类限制」。
+            col.addView(limitNotice(v));
         }
         if (v.tasks.isEmpty()) {
             col.addView(Theme.empty(a, v.message.isEmpty() ? "该账号暂无任务" : v.message));
@@ -263,6 +267,46 @@ final class ScreenTasks {
                 v.canAuto ? new Runnable() {
                     public void run() { autoAll(uid); }
                 } : null);
+    }
+
+    /**
+     * 不可自动执行的**原因**卡片：把「后端为什么只读」说清楚。
+     *
+     * 为什么值得单独一块：`v.message` 里的三类限制（国际区 / 企业版 / 企业切换会话）
+     * 在界面上长得一样，处置方向却完全不同——国际区是区域限制、等不了；企业版要改
+     * 账号定性；企业切换会话要重新登录换个人会话。混成一行小字时用户只会得出
+     * 「它把我当企业版了」这一个（往往还是错的）结论。
+     */
+    private View limitNotice(PanelService.TasksView v) {
+        String kind = "";
+        String hint = "";
+        String m = v.message;
+        if (m.contains("国际")) {
+            kind = "国际区 · 任务只读";
+            hint = "国际区没有成长任务体系，查询正常但接单 / 领奖 / 一键完成都不开放。";
+        } else if (m.contains("企业上下文") || m.contains("enterprise_switch")) {
+            kind = "企业切换会话 · 不参与成长任务";
+            hint = "当前令牌来自企业切换会话，上游会静默丢弃这类行为。重新登录个人会话即可恢复。";
+        } else if (m.contains("企业")) {
+            kind = "企业版 · 无个人成长体系";
+            hint = "账号定性为企业版（或静态 API Key），签到 / 成长任务 / 连登 / 旅行都不适用。"
+                    + "若这是个人号，请在账号行的「类型」里改成「强制个人」。";
+        } else {
+            kind = "不可自动执行";
+            hint = "";
+        }
+        LinearLayout card = Theme.card(a);
+        card.setBackgroundColor((Theme.WARN & 0x00FFFFFF) | 0x14000000);
+        card.addView(Theme.text(a, kind, 13f, Theme.WARN, 2));
+        card.addView(Theme.text(a, m, 12f, Theme.INK2, 0));
+        if (!hint.isEmpty()) {
+            TextView h = Theme.text(a, hint, 11.5f, Theme.INK3, 0);
+            h.setPadding(0, Theme.dp(a, Theme.S2), 0, 0);
+            card.addView(h);
+        }
+        LinearLayout.LayoutParams lp = Theme.cardLp(a, Theme.S2);
+        card.setLayoutParams(lp);
+        return card;
     }
 
     /** 顶部总览：已完成 N / 总数 + 进度条 + 还可领多少分。 */
