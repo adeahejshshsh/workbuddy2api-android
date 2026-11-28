@@ -520,6 +520,10 @@ final class ScreenAccounts {
         // 可用性用**标签**而不是只有一个小圆点：色弱/强光下圆点几乎看不出区别，
         // 而「这个号现在能不能用」是打开账号页最想确认的一件事。
         head.addView(Theme.tag(a, s.statusText(), dotColor));
+        // 国际版必须有自己的标签（与网页的 realm-tag 对齐）：它的「无个人成长体系」是
+        // **区域**限制，不是企业身份。此前壳侧只有「企业 / KEY」两个标签，国际号被
+        // 拒时用户最容易读成「把我当企业版了」—— 那是完全不同的处置方向。
+        if (s.isGlobal()) head.addView(Theme.tag(a, "国际版", Theme.INFO));
         if (s.enterprise) head.addView(Theme.tag(a, "企业", Theme.WARN));
         if (s.apiKey) head.addView(Theme.tag(a, "KEY", Theme.INK3));
         if ("personal".equals(s.override)) head.addView(Theme.tag(a, "强制个人", Theme.ACCENT));
@@ -556,8 +560,16 @@ final class ScreenAccounts {
         hs.addView(acts);
         card.addView(hs);
 
+        // 个人成长体系的判据有两个维度，别混成一个：
+        //   personal   个人号（非企业 / 非 API Key）—— 决定「任务」入口在不在
+        //   checkable  还要再排除国际版 —— 国际区没有 daily-checkin 端点，打过去
+        //              必然被跳过（后端回「国际版账号无签到体系」），按钮给了只会误导。
+        // 网页侧早就是这个口径（`s.enterprise || s.api_key || s.realm === 'global'`
+        // 才隐藏签到），壳侧此前漏了 global 这一维 —— 于是国际号上「签到」可点，
+        // 点下去看到的是「无个人体系」类提示，容易被读成「被当成企业版」。
         boolean personal = !s.enterprise && !s.apiKey;
-        if (personal) acts.addView(actionPill("签到", new Runnable() {
+        boolean checkable = personal && !s.isGlobal();
+        if (checkable) acts.addView(actionPill("签到", new Runnable() {
             public void run() { doCheckin(s); }
         }));
         acts.addView(actionPill("余额", new Runnable() {
