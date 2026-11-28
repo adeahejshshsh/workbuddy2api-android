@@ -222,14 +222,14 @@ var sanitizeRewrites = [][2]string{
 	//   - 品牌词中间不是 0x20 而是零宽空格 → 逐字匹配原串不再命中；
 	//   - 后半段换成 Harness（不是原词 Runtime）→ 即使上游把零宽字符归一化掉，
 	//     归一后的串是 `DeepSeekHarness`，与原句仍不同形。
-	// 渲染出来仍是「DeepSeek​Harness」，语义不变、肉眼可核对。
+	// 渲染出来仍是「DeepSeek Harness」，语义不变、肉眼可核对。
 	// （源码里写 \u200B 转义而非裸零宽字符：裸字符在 diff / 终端里不可见，
 	//   审查时看不出改了什么，也没法 grep。）
 	// 按短语全局替换而非只认开头 —— 同一品牌词在长提示词正文里还会出现多次。
 	// 依据：linguo2625469/workbuddy2api-panel `4f60a4c6`（DSH 身份句改按品牌词表驱动）。
 	// **本项属身份类规则**：sanitize_brand_scope=identity 时不作用于 user/assistant 消息
 	// （实测 user 里的品牌词不触发 11‑-128），见 sanitizeIdentityRewrites。
-	{"DeepSeek​Harness", "DeepSeek\u200BHarness"},
+	{"DeepSeek Harness", "DeepSeek\u200BHarness"},
 	// 数字错误码（11‑-128 / 11‑-128）不在这张表里：子串替换会篡改 base64/ID 里的
 	// 同形片段，改由 sanitizeCodeRe 的边界正则单独处理（见其注释）。
 }

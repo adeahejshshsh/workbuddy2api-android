@@ -125,12 +125,27 @@ func TestMergeAdjacentToolCalls(t *testing.T) {
 		assertSummary(t, summarize(out), []string{"assistant(c00)", "user(-)", "assistant(c01)", "tool(c00)", "tool(c01)"})
 	})
 
-	t.Run("后一条 content 非空不合并", func(t *testing.T) {
-		// content 非空无法无损拼接：不猜语义，原样交给上游。
+	t.Run("前一条空正文、后一条有正文：合并并取后一条正文", func(t *testing.T) {
+		// hub #26 的正面形态：前一批只有 tool_calls、后一批带正文，合并后正文归位。
+		// 旧实现把「后一条 content 非空」判成不合并，于是相邻两批永远合不上 ——
+		// deepseek 系继续撞 11148（上游 tool_pairing_hub26_test.go 同口径）。
 		in := msgs(t, "["+aNil+`,{"role":"assistant","content":"text","tool_calls":[{"id":"c01"}]}`+"]")
 		out, changed := mergeAdjacentToolCalls(in)
+		if !changed {
+			t.Fatal("changed=false，相邻两批应合并")
+		}
+		assertSummary(t, summarize(out), []string{"assistant(c00,c01)"})
+		if c, _ := out[0].(map[string]any)["content"].(string); c != "text" {
+			t.Errorf("正文应取后一条：%q", c)
+		}
+	})
+
+	t.Run("后一条 content 是非空 parts：形状未知不合并", func(t *testing.T) {
+		// 非空结构化 parts 无法无损拼接，宁可漏修也不改形状。
+		in := msgs(t, "["+aNil+`,{"role":"assistant","content":[{"type":"text","text":"x"}],"tool_calls":[{"id":"c01"}]}`+"]")
+		out, changed := mergeAdjacentToolCalls(in)
 		if changed {
-			t.Error("changed=true，content 非空不应合并")
+			t.Error("changed=true，非空 parts 不应合并")
 		}
 		assertSummary(t, summarize(out), []string{"assistant(c00)", "assistant(c01)"})
 	})

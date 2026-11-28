@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -17,10 +16,7 @@ import (
 //   - 404 / 410：会话作废，停止并提示重新发起；
 //   - 成功：作废 packages 缓存（否则「重新登录后点检查还是 401」）并回显余额校验失败。
 func TestAppJSPollLoginResilience(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; login poll test skipped")
-	}
+	nodeBin(t) // 受限环境里 node 需 linker 代跑，nodeBin 会配好 nodeExec/nodePrefix
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
@@ -103,10 +99,10 @@ const out = {};
 	f.Close()
 	// 宿主没有可执行的 node（受限环境里私有目录 exec 被拒）时跳过：
 	// 这条用例验的是 app.js 的浏览器侧逻辑，缺 node 属环境限制而不是回归。
-	if vout, verr := exec.Command(node, "--version").CombinedOutput(); verr != nil {
+	if vout, verr := nodeCmd("--version").CombinedOutput(); verr != nil {
 		t.Skipf("node 不可执行（%v）：%s", verr, vout)
 	}
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := nodeCmd(f.Name(), "app.js").CombinedOutput()
 	if err != nil {
 		t.Fatalf("node failed: %v\n%s", err, out)
 	}

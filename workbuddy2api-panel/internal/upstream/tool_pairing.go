@@ -430,52 +430,66 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	}
 	out := make([]any, 0, len(messages))
 	changed := false
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			out = append(out, m)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok || m["role"] != "assistant" || len(out) == 0 {
+			out = append(out, raw)
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "assistant" && len(out) > 0 {
-			// 形态一：本条是带 tool_calls 的 assistant 且没有正文 → 并入上一条
-			// 同为 assistant 且带 tool_calls 的消息（背靠背的并行调用声明）。
-			if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 && emptyContent(msg["content"]) {
-				if prev, ok := out[len(out)-1].(map[string]any); ok {
-					if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-						if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 {
-							prev["tool_calls"] = append(prevCalls, tcs...)
-							mergeReasoningContent(prev, msg)
-							changed = true
-							continue // 本条已并入上一条，不再单独出站
-						}
-					}
-				}
-			}
-			// 形态二（反向）：本条是纯正文 assistant，上一条是带 tool_calls 但没正文的
-			// assistant → 把正文折进上一条，合成 assistant(正文 + tool_calls)。这样
-			// "声明 tool_calls 的 assistant 紧跟它自己的结果"在两种拆分顺序下都成立。
-			//
-			// 谁会产出这个顺序：部分 OpenAI 兼容 agent 客户端的回放顺序（正文与
-			// 调用声明拆成两条独立 assistant）。
-			//
-			// 条件同样从严：只认**字符串正文**（数组正文可能含多模态块，拼接会丢结构，
-			// 交给 repackToolResultBlocks 原样处理）；上一条必须自身无正文。
-			if _, hasCalls := msg["tool_calls"]; !hasCalls {
-				if txt, ok := msg["content"].(string); ok && txt != "" {
-					if prev, ok := out[len(out)-1].(map[string]any); ok {
-						if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-							if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 && emptyContent(prev["content"]) {
-								prev["content"] = txt
-								mergeReasoningContent(prev, msg)
-								changed = true
-								continue // 正文已折进上一条
-							}
-						}
-					}
-				}
-			}
+		prev, ok := out[len(out)-1].(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
 		}
-		out = append(out, m)
+		ptc, _ := prev["tool_calls"].([]any)
+		tc, _ := m["tool_calls"].([]any)
+		if len(ptc) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		// 正文：字符串、缺省、或**空数组**才并；双方都空则只并 tool_calls。
+		//
+		// 空数组也算空（issue #283 / hub #26 实测形态）：Responses 回放里
+		// `"content":[]` 是「这一条只有 tool_calls」的正常写法，把它当结构化 parts
+		// 跳过会让「相邻两批调用」永远合不上 —— 正是 11148 的残留形态。
+		// 非空 parts 数组仍原样跳过：形状未知，宁可漏修也不改形状。
+		pc, pOK := prev["content"].(string)
+		cc, cOK := m["content"].(string)
+		// 后一条 content 非空且不是字符串 → 无法无损拼接，跳过（改形状风险更大）。
+		if !cOK && !emptyContent(m["content"]) {
+			out = append(out, raw)
+			continue
+		}
+		// 前一条 content 是非空 parts → 合并后**原样保留**（并入只追加 tool_calls，
+		// 不覆盖前一条正文）。这条是 hub #26 的「相邻两批并成一批」的必要条件：
+		// 前一批往往是 content:[] 或 parts，后一批是空正文的续调用。
+		keepPrevContent := !pOK && !emptyContent(prev["content"])
+		merged := map[string]any{}
+		for k, v := range prev {
+			merged[k] = v
+		}
+		if keepPrevContent {
+			// 已在 merged 里（拷贝自 prev），保持原样
+		} else if pc != "" || cc != "" {
+			merged["content"] = pc + cc
+		} else {
+			delete(merged, "content")
+		}
+		merged["tool_calls"] = append(append([]any{}, ptc...), tc...)
+		var rcs []string
+		if pr, ok := prev["reasoning_content"].(string); ok && pr != "" {
+			rcs = append(rcs, pr)
+		}
+		if cr, ok := m["reasoning_content"].(string); ok && cr != "" {
+			rcs = append(rcs, cr)
+		}
+		if len(rcs) > 0 {
+			merged["reasoning_content"] = strings.Join(rcs, "\n")
+		} else {
+			delete(merged, "reasoning_content")
+		}
+		out[len(out)-1] = merged
+		changed = true
 	}
 	if !changed {
 		return messages, false
@@ -483,8 +497,8 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	return out, true
 }
 
-// mergeReasoningContent 把 src 的 reasoning_content 并入 dst（两边都有则换行拼接）。
-// deepseek 多轮要求 assistant 带思维链回填，合并时丢弃会换一个错误。
+// declaredToolCallIDs 返回一条 assistant 消息 tool_calls 里的非空 id（其他消息为 nil）。
+
 func mergeReasoningContent(dst, src map[string]any) {
 	rc, _ := src["reasoning_content"].(string)
 	if rc == "" {

@@ -438,6 +438,7 @@ func main() {
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
 	live := livecfg.New(livecfg.Snapshot{
 		APIKey:                cfg.APIKey,
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		AdminAPIKey:           cfg.AdminAPIKey, // 本仓新增：面板与运维面的独立门禁
 		SoftCooldown:          cfg.SoftRateDur,
 		SanitizeFingerprints:  cfg.Features.SanitizeBlacklistFingerprints,
@@ -1002,6 +1003,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
 	live.Store(livecfg.Snapshot{
 		APIKey:                newCfg.APIKey,
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		AdminAPIKey:           newCfg.AdminAPIKey,
 		SoftCooldown:          newCfg.SoftRateDur,
 		SanitizeFingerprints:  newCfg.Features.SanitizeBlacklistFingerprints,

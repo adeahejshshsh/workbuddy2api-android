@@ -76,6 +76,10 @@
     "restriction_hold_seconds": 1800,
     "tls_fingerprint": "node"
   },
+  "security": {
+    "ip_blacklist": []
+  },
+
   "features": {
     "sanitize_blacklist_fingerprints": true,
     "sanitize_brand_scope": "all",

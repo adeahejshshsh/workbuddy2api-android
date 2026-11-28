@@ -76,6 +76,9 @@ type Config struct {
 	// 前缀均可），value = 6004 限流时改用的等价模型。空/nil = 不降级（老行为）。
 	// 只对 6004 模型级限流生效；降级不写持久状态，冷却到期自动回原模型。
 	ModelFallback func() map[string]string
+	// IPBlacklist 入站 IP 黑名单原始条目（config security.ip_blacklist，issue #244；
+	// Live 为 nil 的裸用/测试路径经 loadLive() 归一化后使用）。
+	IPBlacklist []string
 
 	// ModelsAliases 模型映射原始条目（models.aliases，"客户端名=真实名"，issue #30）。
 	// 运行时用 livecfg.NormalizeModelAliases 归一化后查（Live 为 nil 的裸用路径也走这里）。
@@ -196,6 +199,7 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		WatermarkStripEnabled: h.cfg.WatermarkStripEnabled,
 		ToolOnlyRescue:        h.cfg.ToolOnlyRescue,
 		ThreeDEnabled:         h.cfg.ThreeDEnabled,
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
 	}
 }
 
@@ -463,7 +467,20 @@ func (h *Handler) admitBudget(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// ipBlocked 报告入站请求是否命中 security.ip_blacklist（issue #244）。
+func (h *Handler) ipBlocked(r *http.Request) bool {
+	return h.loadLive().IPBlacklist.Blocks(requestClientIP(r))
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
+	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
+	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
+	// 门外（面板是唯一的在线恢复入口）。
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
+		return
+	}
 	// 积分闸**不能放在这里**：ServeHTTP 跑在 withAuth / withAnthropicAuth 之前，
 	// 未鉴权请求也能读到「used X of Y」并把 budget.rejected 计数打脏。改为在各
 	// 真正烧积分的 handler 开头判（chatCompletions / images / videos）——那些点
