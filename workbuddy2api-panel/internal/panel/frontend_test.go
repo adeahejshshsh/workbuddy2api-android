@@ -22,8 +22,38 @@ var (
 	nodePrefix []string
 )
 
+// ensureNodeExec 惰性兜底：测试没先调 nodeBin（或并发把全局冲回默认值）时，
+// 直接 exec 私有目录的 node 会 permission denied。这里探测一次并配置好代跑方式。
+//
+// 为什么必须在 nodeCmd 里兜：用例分散在十几个文件里，靠「每个测试都记得先调
+// nodeBin」是维护不住的——漏一个就红，而红的原因是执行方式而非被测逻辑。
+var nodeProbed bool
+
+func ensureNodeExec() {
+	if nodeProbed || nodeExec != "node" || len(nodePrefix) != 0 {
+		return
+	}
+	nodeProbed = true
+	if _, err := exec.Command("node", "--version").CombinedOutput(); err == nil {
+		return // 能直接跑，保持 nodeExec="node"
+	}
+	p, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	const linker = "/system/bin/linker64"
+	if _, serr := os.Stat(linker); serr != nil {
+		return
+	}
+	if _, verr := exec.Command(linker, p, "--version").CombinedOutput(); verr != nil {
+		return
+	}
+	nodeExec, nodePrefix = linker, []string{p}
+}
+
 // nodeCmd 构造跑 node 的命令（自动处理 linker64 代跑）。
 func nodeCmd(args ...string) *exec.Cmd {
+	ensureNodeExec()
 	full := append(append([]string{}, nodePrefix...), args...)
 	cmd := exec.Command(nodeExec, full...)
 	// 钉死时区：面板按**浏览器本地时区**渲染时间，而 node 进程默认可能是 UTC。
@@ -40,20 +70,13 @@ func nodeBin(t *testing.T) string {
 	if err != nil {
 		t.Skip("node not available; JS checks skipped")
 	}
-	if out, err := exec.Command(node, "--version").CombinedOutput(); err == nil {
-		nodeExec, nodePrefix = node, nil
-		return node
-	} else if !strings.Contains(err.Error(), "permission denied") {
+	// 执行方式统一交给 ensureNodeExec 决定（直接 exec / linker 代跑），
+	// 这里只负责「跑不起来就跳过」。**不要**在成功分支里回写全局 ——
+	// 那会把已经配好的 linker 方案重置回直接 exec，后续测试全部 permission denied。
+	ensureNodeExec()
+	if out, err := nodeCmd("--version").CombinedOutput(); err != nil {
 		t.Skipf("node 不可执行（%v）: %s; JS checks skipped", err, strings.TrimSpace(string(out)))
 	}
-	const linker = "/system/bin/linker64"
-	if _, err := os.Stat(linker); err != nil {
-		t.Skipf("node 需 linker64 代跑但 %s 不存在; JS checks skipped", linker)
-	}
-	if out, err := exec.Command(linker, node, "--version").CombinedOutput(); err != nil {
-		t.Skipf("linker64 代跑的 node 不可用（%v）: %s; JS checks skipped", err, strings.TrimSpace(string(out)))
-	}
-	nodeExec, nodePrefix = linker, []string{node}
 	return node
 }
 
@@ -794,14 +817,70 @@ process.stdout.write(JSON.stringify({
 		t.Fatalf("expiry summary=%s want %s", out, want)
 	}
 }
+func TestIndexHTMLConfigInputsUnique(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	body := rec.Body.String()
 
-// TestAppJSCollectConfigClearable 钉住 collectConfig 的空串语义。
-//
-// 覆盖型字段（user_agent / prompt_file）空串必须照发：漏发会让面板显示"已保存"
-// 而 config.json 里的值没变（issue #102 附带发现 2）。
-//
-// 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
-// 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
+	re := regexp.MustCompile(`<input[^>]*>`)
+	nameRe := regexp.MustCompile(`\sname="([^"]+)"`)
+	typeRe := regexp.MustCompile(`\stype="([^"]+)"`)
+	seen := map[string]int{}
+	for _, tag := range re.FindAllString(body, -1) {
+		nm, ty := nameRe.FindStringSubmatch(tag), typeRe.FindStringSubmatch(tag)
+		// radio 组靠同名互斥，重复是正确写法；其余同名会互相覆盖。
+		if nm == nil || (ty != nil && ty[1] == "radio") {
+			continue
+		}
+		seen[nm[1]]++
+	}
+	if len(seen) == 0 {
+		t.Fatal("no named inputs found in index.html")
+	}
+	for name, n := range seen {
+		if n > 1 {
+			t.Errorf("input name=%q 出现 %d 次（同名会互相覆盖，只保留一个）", name, n)
+		}
+	}
+}
+
+// TestAppJSIdsExistInHTML 钉住「app.js 里 $('id') 引用的字面 id 必须在 index.html 里存在」。
+// 为什么需要：元素缺失时 $('x').innerHTML = ... 抛 TypeError，而 loadLogs 这类函数把它吞在
+// try/catch 里 —— 症状是整块视图静默空白（运行日志在合并 PR #87 时就丢过一次），
+// 而所有 Go 测试与 JS 语法检查全绿。
+// 上游 2026-11-27 批次的前端用例（到期分布展开 / 任务进度标签 / Token 时序图例）
+// 依赖 app.js、index.html 侧的对应渲染函数，而本仓面板 UI 是自研改造版、这两份前端
+// 资源未随该批次合入 —— 用例留下只会常红。前端对齐后按原样恢复（见 CHANGELOG）。
+
+func TestAppJSIdsExistInHTML(t *testing.T) {
+	app, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// dynamicIds 运行时才拼进 DOM 的 id（账号行、任务行里的按钮由 render* 生成），
+	// 不可能出现在 index.html 的静态骨架里 —— 它们由各自的渲染用例覆盖。
+	dynamicIds := map[string]bool{
+		"btnRemarks": true, // 账号池批量操作条：备注/分组按钮按行生成
+	}
+	n := 0
+	for _, m := range regexp.MustCompile(`\$\('([A-Za-z0-9_-]+)'\)`).FindAllStringSubmatch(string(app), -1) {
+		n++
+		if dynamicIds[m[1]] {
+			continue
+		}
+		if !strings.Contains(string(html), `id="`+m[1]+`"`) {
+			t.Errorf("app.js 引用的 id 在 index.html 里不存在: %s", m[1])
+		}
+	}
+	if n == 0 {
+		t.Fatal("没有从 app.js 里扫到任何 id 引用，正则可能失效")
+	}
+}
 func TestAppJSCollectConfigClearable(t *testing.T) {
 	nodeBin(t)
 	script := `const fs = require('fs');
@@ -1156,10 +1235,7 @@ process.exit(0);
 // idle/normal 与缺字段必须安静——「模型与档位」是唯一能看到 congested/unavailable 的地方。
 // 行为断言而非字符串断言：后者在 `if (false)` 这种「代码在但永远不跑」下仍会通过。
 func TestAppJSModelBusyTag(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; model busy tag test skipped")
-	}
+	nodeBin(t)
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
@@ -1202,10 +1278,10 @@ process.stdout.write(JSON.stringify({
 	f.Close()
 	// node 可能找得到但**执行不了**（受限环境里私有目录 exec 被拒）：
 	// 与其他 JS 用例同口径，先真跑一次 --version 再决定跳过。
-	if _, err := exec.Command(node, "--version").Output(); err != nil {
+	if _, err := nodeCmd("--version").Output(); err != nil {
 		t.Skipf("node 不可执行（%v）; JS checks skipped", err)
 	}
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := nodeCmd(f.Name(), "app.js").CombinedOutput()
 	if err != nil {
 		t.Fatalf("model busy tag node test failed: %v\n%s", err, out)
 	}

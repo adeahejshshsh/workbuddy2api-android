@@ -25,6 +25,7 @@ import (
 	"log"
 	"sort"
 	"time"
+
 )
 
 // windowKey 窗口键：账号 + 裸模型名（不含域前缀）。
@@ -201,10 +202,13 @@ func (p *Pool) RecordWindowProbe(uid, model string, resetAt time.Time, attempts 
 		w.LastTry = now
 	}
 	w.Attempts = attempts
+	// LastResult 会原样显示在面板的额度窗口表里，上游回执是中文——按字节切会把
+	// 最后一个汉字劈开，面板上就是一片「��」。
 	if len(result) > 200 {
-		// 按 rune 截断（审查 C5-65）：原先按**字节**切，中文/emoji 结果会被切成
-		// 半个 UTF-8 序列 —— 落盘与面板展示成 U+FFFD 乱码，运维看不清探针到底
-		// 返回了什么（这条字段存在的唯一意义就是给人看）。
+		// 按 rune 截断（审查 C5-65）：按字节切会把中文/emoji 劈成半个 UTF-8 序列，
+		// 落盘与面板展示成 U+FFFD 乱码，运维看不清探针到底返回了什么（这条字段
+		// 存在的唯一意义就是给人看）。**口径是 200 个字符**，不是 200 字节 ——
+		// 中文占 3 字节，按字节切只剩 66 个字，日志可读性差一半。
 		result = truncateRunes(result, 200)
 	}
 	w.LastResult = result

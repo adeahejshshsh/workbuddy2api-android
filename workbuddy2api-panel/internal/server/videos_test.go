@@ -9,8 +9,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -241,7 +243,48 @@ func TestVideosSubmitAsync(t *testing.T) {
 	}
 }
 
-// TestVideosSyncWaitsForCompletion 默认同步等：running→completed，回成品 URL 与实扣积分；
+// TestVideosSubmitDefaultsToAsync 不写 wait 时**立刻**回 task_id，不再同步等到出片（2026-11 兼容修）。
+//
+// 钉住的事实：真实客户端的单次请求预算远小于出片时长。实测 DSH 插件 dsh-imagegen 的提交预算是
+// 120s，而 minimax 出片约 124s、kling 约 473s —— 网关替客户端扛等待时，提交必然在 120s 被掐断
+// （面板日志就是 `video | 499 | total=120.0s | out=interrupted`）：上游任务已建好、积分照扣，
+// 客户端却只收到一次断连。缺省异步之后，客户端拿到 task_id 自己轮询，等待预算归它自己管。
+//
+// 同时钉住第二条：单独给 timeout_seconds 只是「wait:true 时的上限」，不该反过来触发同步等待。
+func TestVideosSubmitDefaultsToAsync(t *testing.T) {
+	f := &videoFake{on: func(c videoCall) (int, string) {
+		switch c.Path {
+		case "/v2/videos/generations":
+			return 200, videoSubmitOK
+		case "/v2/videos/tasks":
+			return 200, videoTaskDone
+		}
+		return 404, `{"code":404,"msg":"unexpected"}`
+	}}
+	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+
+	for _, body := range []string{
+		`{"prompt":"一只猫在草地上奔跑","seconds":4}`,
+		`{"prompt":"一只猫在草地上奔跑","seconds":4,"timeout_seconds":600}`,
+	} {
+		rec := postVideo(t, h, body)
+		if rec.Code != 200 {
+			t.Fatalf("body=%s code=%d body=%s", body, rec.Code, rec.Body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("回程不是 JSON：%s", rec.Body)
+		}
+		if got["task_id"] != videoTestTaskID || got["status"] != "queued" {
+			t.Fatalf("body=%s 应立刻回 task_id + queued：%v", body, got)
+		}
+	}
+	if n := f.count("/v2/videos/tasks"); n != 0 {
+		t.Fatalf("缺省不该同步轮询上游，实际查了 %d 次", n)
+	}
+}
+
+// TestVideosSyncWaitsForCompletion wait=true 显式同步等：running→completed，回成品 URL 与实扣积分；
 // 同一任务再查不会重复记账（台账 Charged 标记）。
 func TestVideosSyncWaitsForCompletion(t *testing.T) {
 	fastVideoPoll(t)
@@ -262,7 +305,7 @@ func TestVideosSyncWaitsForCompletion(t *testing.T) {
 	p := imagePool()
 	h := NewHandler(Config{Pool: p, Upstream: f.client()})
 
-	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4}`)
+	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4,"wait":true}`)
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -318,7 +361,7 @@ func TestVideosFailedTaskReturns502(t *testing.T) {
 	}}
 	p := imagePool()
 	h := NewHandler(Config{Pool: p, Upstream: f.client()})
-	rec := postVideo(t, h, `{"prompt":"x","seconds":4}`)
+	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":true}`)
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("code=%d want 502 body=%s", rec.Code, rec.Body)
 	}
@@ -522,5 +565,76 @@ func TestVideoRepeatPollKeepsUsage(t *testing.T) {
 	st, _ := h.cfg.Pool.Status("c1")
 	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
 		t.Fatalf("应只记一次账：%+v", st.ModelCosts)
+	}
+}
+
+// TestVideosRecordedInPanel 出片必须进面板可见的请求台账（issue #249）。
+//
+// POST /v1/videos 与 /v1/videos/generations 是同一个 handler，此前只有后者登记在
+// isChatEntry 里：走标准 OpenAI Videos 路径的客户端因此没有 X-Request-Id、不入 JSONL
+// 归档，面板「请求记录」看不到这笔视频积分，控制台行也在 effort 处就结束（没有
+// rid/out/try/credit 段）——用户看到的就是「生视频不统计积分」。
+func TestVideosRecordedInPanel(t *testing.T) {
+	fastVideoPoll(t)
+	f := &videoFake{on: func(c videoCall) (int, string) {
+		switch c.Path {
+		case "/v2/videos/generations":
+			return 200, videoSubmitOK
+		case "/v2/videos/tasks":
+			return 200, videoTaskDone
+		}
+		return 404, `{"code":404,"msg":"unexpected"}`
+	}}
+	reqLog := reqlog.New(reqlog.Config{})
+	h := NewHandler(Config{
+		Pool:             imagePool(),
+		Upstream:         f.client(),
+		RequestLog:       reqLog,
+		RecordClientInfo: true,
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/videos", strings.NewReader(`{"prompt":"一只猫","seconds":4,"wait":true}`))
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+	req.Header.Set("User-Agent", "test-video/1.0")
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("X-Request-Id"); !strings.HasPrefix(got, "req-") {
+		t.Fatalf("POST /v1/videos 也应有 X-Request-Id，实际 %q", got)
+	}
+	s := reqLog.Snapshot()
+	if len(s.Recent) != 1 {
+		t.Fatalf("请求台账应记 1 条，实际 %d 条：%+v", len(s.Recent), s.Recent)
+	}
+	e := s.Recent[0]
+	if e.Path != "/v1/videos" || e.Model != "minimax-video-h3" || !e.OK {
+		t.Fatalf("事件 path/model/ok 不对：%+v", e)
+	}
+	if e.Account == "" || e.Credit != 57.14 || e.TotalTokens != 200000 {
+		t.Fatalf("事件应带账号与上游用量（credit/tokens）：%+v", e)
+	}
+	if e.ClientIP == "" || !strings.Contains(e.UserAgent, "test-video") {
+		t.Fatalf("事件应带来源（IP/UA）：%+v", e)
+	}
+}
+
+// 上游回执是中文时按字节切会劈开最后一个汉字，客户端收到的错误信息末尾变乱码。
+// 断言「切完仍是合法 UTF-8」而不是断言具体字符数：修法可以换实现，边界不能破。
+func TestClipTextRuneSafe(t *testing.T) {
+	s := strings.Repeat("上游提交回执缺少任务 id", 30) // 纯中文，任意 200 字节切点必落在字符中间
+	for _, n := range []int{1, 2, 3, 5, 7, 200, 199} {
+		got := clipText(s, n)
+		if !utf8.ValidString(got) {
+			t.Fatalf("n=%d 切出非法 UTF-8: %q", n, got)
+		}
+		if !strings.HasSuffix(got, "…") {
+			t.Fatalf("n=%d 应带省略号: %q", n, got)
+		}
+	}
+	if got := clipText("短", 200); got != "短" {
+		t.Fatalf("未超限不该改动: %q", got)
 	}
 }

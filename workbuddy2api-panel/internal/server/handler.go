@@ -76,6 +76,9 @@ type Config struct {
 	// 前缀均可），value = 6004 限流时改用的等价模型。空/nil = 不降级（老行为）。
 	// 只对 6004 模型级限流生效；降级不写持久状态，冷却到期自动回原模型。
 	ModelFallback func() map[string]string
+	// IPBlacklist 入站 IP 黑名单原始条目（config security.ip_blacklist，issue #244；
+	// Live 为 nil 的裸用/测试路径经 loadLive() 归一化后使用）。
+	IPBlacklist []string
 
 	// ModelsAliases 模型映射原始条目（models.aliases，"客户端名=真实名"，issue #30）。
 	// 运行时用 livecfg.NormalizeModelAliases 归一化后查（Live 为 nil 的裸用路径也走这里）。
@@ -196,6 +199,7 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		WatermarkStripEnabled: h.cfg.WatermarkStripEnabled,
 		ToolOnlyRescue:        h.cfg.ToolOnlyRescue,
 		ThreeDEnabled:         h.cfg.ThreeDEnabled,
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
 	}
 }
 
@@ -463,7 +467,20 @@ func (h *Handler) admitBudget(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// ipBlocked 报告入站请求是否命中 security.ip_blacklist（issue #244）。
+func (h *Handler) ipBlocked(r *http.Request) bool {
+	return h.loadLive().IPBlacklist.Blocks(requestClientIP(r))
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
+	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
+	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
+	// 门外（面板是唯一的在线恢复入口）。
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
+		return
+	}
 	// 积分闸**不能放在这里**：ServeHTTP 跑在 withAuth / withAnthropicAuth 之前，
 	// 未鉴权请求也能读到「used X of Y」并把 budget.rejected 计数打脏。改为在各
 	// 真正烧积分的 handler 开头判（chatCompletions / images / videos）——那些点
@@ -1411,6 +1428,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	// 入站必须是 JSON。上游对畸形体只回「invalid character 'P' looking for beginning of
+	// value」+ code 11101——从这句话看不出是谁把 body 发坏的，而网关此前会原样转发
+	// （2026-11-27 真机实测：body 以 "POST " 开头也照转）。这里提前拦住，并把开头片段
+	// 回给客户端：报的人一眼就能看到自己的客户端到底发了什么，不用等服务端抓包。
+	if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
+		return
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
@@ -1997,6 +2023,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// （issue #83 生产实测：refresh 恒 12153 的号 chat 仍 200）。
 				// 这种号不罚、也不换号——直接拿现有 AT 发这一次请求。
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && upstream.SessionDeadButUsable(acct) {
+					h.cfg.Pool.MarkRenewDead(acct.UID)
 					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
 						logfmt.Label(acct.UID, acct.NicknameValue()))
 				} else {
@@ -2719,6 +2746,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.toolsDeclared = len(declaredTools)
 			if stats.SawToolCalls() {
 				st.toolCalls = 1
+			}
+			if len(declaredTools) > 0 && !stats.SawToolCalls() && stats.FinishReason() == "stop" {
+				// 带上用量：tok≈think 时正文几乎是空的（模型想完就收，客户端看到「说到一半」），
+				// tok 远大于 think 才是真的答完了。没有这两个数，事后无法区分这两类收尾。
+				ct, hasCT := stats.Tokens()
+				th, hasTh := stats.Thinking()
+				log.Printf("INFO: [server] stream acct=%s model=%s: finish_reason=stop with zero tool_calls despite %d declared tool(s) (tok=%d think=%d hasTok=%v hasThink=%v 本轮无工具调用，正常收尾)",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, len(declaredTools), ct, th, hasCT, hasTh)
+			}
+			// 正文截断留痕：finish_reason=length 表示上游在输出额度处切断了这一轮。
+			// 此前 reqlog 不记 finish_reason、日志也没有任何 length 行，「回答写到一半
+			// 就停了」在运维侧完全不可见（只能靠猜）。这里落一行可计数的 WARN（进
+			// 错误汇总），带用量与「客户端是否自带限额」——一眼分清「客户端额度太小」
+			// 与「思考吃光同一份额度」（后者是 cn:deepseek 系的真实高频成因）。
+			if stats.FinishReason() == "length" && !stats.SawToolCalls() {
+				ct, hasCT := stats.Tokens()
+				th, hasTh := stats.Thinking()
+				log.Printf("WARN: [server] stream acct=%s model=%s: finish_reason=length 正文截断（tok=%d think=%d hasTok=%v hasThink=%v 客户端限额=%v）——输出额度用尽，上游在此处切断",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, ct, th, hasCT, hasTh, bodyHasOutputLimit(body))
 			}
 			st.ttfb = stats.TTFB()
 			// usage 缺失时保留 chatStat.toks 的 -1 哨兵（观测缺失 → 显示 "-"），

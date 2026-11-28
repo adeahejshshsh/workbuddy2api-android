@@ -75,7 +75,14 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 			if role == "tool" {
 				id, _ := mm["tool_call_id"].(string)
 				if !want[id] {
-					break
+					// 孤儿结果（对不上本批任何调用）：暂存待后移，**不能 break** ——
+					// 它后面可能还有本批的合法结果，break 会让那些结果永久停在原位、
+					// 中间夹着插入物，照样 11148。孤儿本身稍后由
+					// cleanupOrphanToolCalls 整条删掉，这里只保证不遮挡后续结果。
+					between = append(between, messages[i])
+					sawNonTool = true
+					i++
+					continue
 				}
 				results = append(results, messages[i])
 				if sawNonTool {
@@ -218,7 +225,16 @@ func reorderEarlyToolResults(messages []any) ([]any, bool) {
 	return out, true
 }
 
-// declaredToolCallIDs 返回一条 assistant 消息 tool_calls 里的非空 id（其他消息为 nil）。
+// mergeAdjacentToolCalls 把「前一条带 tool_calls 的 assistant」与紧随其后的 assistant
+// 合并成一条（正文拼接、tool_calls 并批）。中间没有 tool 结果的相邻 assistant 在 wire
+// 上就是同一轮：拆开会让前一批 tool_calls 变成「无结果调用」——上游判 11148。
+//
+// 真实成因（hub #26 同款）：Responses 回放里 call / output 交错出现时，正文消息会把
+// 前一批调用提前 flush 成独立一条，后续调用落进正文那条，出站就是相邻两批。
+// 纯文本相邻回复（前一条无 tool_calls）不动——那是两轮真实对话，合并反而制造
+// 「连续 assistant」的异常形状。
+//
+// 只合并字符串（或缺省）正文：content 是结构化 parts 时形状未知，宁可漏修也不改形状。
 func declaredToolCallIDs(raw any) []string {
 	m, ok := raw.(map[string]any)
 	if !ok || m["role"] != "assistant" {
@@ -351,8 +367,10 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 		msg["tool_calls"] = keptCalls
 	}
-	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除。
+	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除；
+	// 同一 call_id 的重复结果只留第一条（上游一个调用只认一条结果，多出来的判 11148）。
 	kept := make([]any, 0, len(messages))
+	seenResult := map[string]bool{}
 	for _, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
@@ -361,10 +379,11 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 		if role, _ := msg["role"].(string); role == "tool" {
 			id, _ := msg["tool_call_id"].(string)
-			if !keepCalls[id] {
+			if !keepCalls[id] || seenResult[id] {
 				changed = true
 				continue
 			}
+			seenResult[id] = true
 		}
 		kept = append(kept, m)
 	}
@@ -411,52 +430,66 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	}
 	out := make([]any, 0, len(messages))
 	changed := false
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			out = append(out, m)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok || m["role"] != "assistant" || len(out) == 0 {
+			out = append(out, raw)
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "assistant" && len(out) > 0 {
-			// 形态一：本条是带 tool_calls 的 assistant 且没有正文 → 并入上一条
-			// 同为 assistant 且带 tool_calls 的消息（背靠背的并行调用声明）。
-			if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 && emptyContent(msg["content"]) {
-				if prev, ok := out[len(out)-1].(map[string]any); ok {
-					if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-						if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 {
-							prev["tool_calls"] = append(prevCalls, tcs...)
-							mergeReasoningContent(prev, msg)
-							changed = true
-							continue // 本条已并入上一条，不再单独出站
-						}
-					}
-				}
-			}
-			// 形态二（反向）：本条是纯正文 assistant，上一条是带 tool_calls 但没正文的
-			// assistant → 把正文折进上一条，合成 assistant(正文 + tool_calls)。这样
-			// "声明 tool_calls 的 assistant 紧跟它自己的结果"在两种拆分顺序下都成立。
-			//
-			// 谁会产出这个顺序：部分 OpenAI 兼容 agent 客户端的回放顺序（正文与
-			// 调用声明拆成两条独立 assistant）。
-			//
-			// 条件同样从严：只认**字符串正文**（数组正文可能含多模态块，拼接会丢结构，
-			// 交给 repackToolResultBlocks 原样处理）；上一条必须自身无正文。
-			if _, hasCalls := msg["tool_calls"]; !hasCalls {
-				if txt, ok := msg["content"].(string); ok && txt != "" {
-					if prev, ok := out[len(out)-1].(map[string]any); ok {
-						if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-							if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 && emptyContent(prev["content"]) {
-								prev["content"] = txt
-								mergeReasoningContent(prev, msg)
-								changed = true
-								continue // 正文已折进上一条
-							}
-						}
-					}
-				}
-			}
+		prev, ok := out[len(out)-1].(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
 		}
-		out = append(out, m)
+		ptc, _ := prev["tool_calls"].([]any)
+		tc, _ := m["tool_calls"].([]any)
+		if len(ptc) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		// 正文：字符串、缺省、或**空数组**才并；双方都空则只并 tool_calls。
+		//
+		// 空数组也算空（issue #283 / hub #26 实测形态）：Responses 回放里
+		// `"content":[]` 是「这一条只有 tool_calls」的正常写法，把它当结构化 parts
+		// 跳过会让「相邻两批调用」永远合不上 —— 正是 11148 的残留形态。
+		// 非空 parts 数组仍原样跳过：形状未知，宁可漏修也不改形状。
+		pc, pOK := prev["content"].(string)
+		cc, cOK := m["content"].(string)
+		// 后一条 content 非空且不是字符串 → 无法无损拼接，跳过（改形状风险更大）。
+		if !cOK && !emptyContent(m["content"]) {
+			out = append(out, raw)
+			continue
+		}
+		// 前一条 content 是非空 parts → 合并后**原样保留**（并入只追加 tool_calls，
+		// 不覆盖前一条正文）。这条是 hub #26 的「相邻两批并成一批」的必要条件：
+		// 前一批往往是 content:[] 或 parts，后一批是空正文的续调用。
+		keepPrevContent := !pOK && !emptyContent(prev["content"])
+		merged := map[string]any{}
+		for k, v := range prev {
+			merged[k] = v
+		}
+		if keepPrevContent {
+			// 已在 merged 里（拷贝自 prev），保持原样
+		} else if pc != "" || cc != "" {
+			merged["content"] = pc + cc
+		} else {
+			delete(merged, "content")
+		}
+		merged["tool_calls"] = append(append([]any{}, ptc...), tc...)
+		var rcs []string
+		if pr, ok := prev["reasoning_content"].(string); ok && pr != "" {
+			rcs = append(rcs, pr)
+		}
+		if cr, ok := m["reasoning_content"].(string); ok && cr != "" {
+			rcs = append(rcs, cr)
+		}
+		if len(rcs) > 0 {
+			merged["reasoning_content"] = strings.Join(rcs, "\n")
+		} else {
+			delete(merged, "reasoning_content")
+		}
+		out[len(out)-1] = merged
+		changed = true
 	}
 	if !changed {
 		return messages, false
@@ -464,8 +497,8 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	return out, true
 }
 
-// mergeReasoningContent 把 src 的 reasoning_content 并入 dst（两边都有则换行拼接）。
-// deepseek 多轮要求 assistant 带思维链回填，合并时丢弃会换一个错误。
+// declaredToolCallIDs 返回一条 assistant 消息 tool_calls 里的非空 id（其他消息为 nil）。
+
 func mergeReasoningContent(dst, src map[string]any) {
 	rc, _ := src["reasoning_content"].(string)
 	if rc == "" {

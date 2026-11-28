@@ -93,6 +93,13 @@ type Status struct {
 	// account_share），0 = 未配置。透出来是为了让配置能自证生效：uid 打错时这里恒 0。
 	Priority int     `json:"priority,omitempty"`
 	Share    float64 `json:"share,omitempty"`
+	// RenewDead 上游已判死 refresh token、access token 仍有效（chat 还能用）。
+	// 与 session_dead_fails 的差别是「还有救没救」：那个还能靠重登/重试恢复，
+	// 这个从置位起就只剩 access token 的自然寿命，到期即断服（issue #296）。
+	RenewDead bool `json:"renew_dead,omitempty"`
+	// AccessExpires access token 到期时刻（零值 = 未知）。RenewDead 时它就是断服时刻，
+	// 面板据此倒计时——「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种决策。
+	AccessExpires time.Time `json:"access_expires,omitempty"`
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
@@ -112,6 +119,12 @@ type Status struct {
 	// Realm 账号域（cn/global，auth.Realm() 计算值；含 global.enabled 开关闸）。
 	// 供面板/状态接口按域分组展示。
 	Realm string `json:"realm,omitempty"`
+	// Domain 凭证签发主机（auth 文件里的 domain 原值，如 www.codebuddy.cn /
+	// www.workbuddy.cn / www.workbuddy.ai）。
+	// 为什么单独给：同一 realm 下有多个签发方，上游清退是按签发方整批扫的
+	// （#296：cn 域 23 个 codebuddy.cn 号被清 21，同形态的 workbuddy.cn 号全活）。
+	// 出事时要能按签发方分组看「哪一批没了」，不能靠 realm 分组。
+	Domain string `json:"domain,omitempty"`
 	// Enterprise 企业版账号（auth.EnterpriseID 非空，计算值不落盘）。
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
@@ -340,6 +353,11 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	// renewDead 上游已判死 refresh token、但 access token 还没过期（chat 仍 200）。
+	// 与 sessionDeadFails 正交：那个是「AT 也废了、离禁用还差几次」，这个是「还能用但
+	// 再也续不上」——access token 到期即断服，期间没有任何自动续期路径（issue #296）。
+	// 运行态不持久化：重启后下一轮余额刷新（5m）会重新置位，为此改 state 结构不值。
+	renewDead bool
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态

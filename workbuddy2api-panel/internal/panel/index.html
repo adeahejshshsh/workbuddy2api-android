@@ -531,11 +531,22 @@ body.veil-open { overflow: hidden; }
     align-items: center; gap: 9px; margin-bottom: 4px; color: var(--ink-3);
     font-size: 11px; }
   .pk-expiry-hdr > b { text-align: right; font-weight: 600; }
-  .pk-expiry-row { display: grid; grid-template-columns: 64px minmax(80px, 1fr) 72px;
-    align-items: center; gap: 9px; min-height: 30px; padding-right: 2px; }
-  .pk-expiry-row > span { color: var(--ink-3); font-size: 11.5px; }
-  .pk-expiry-row > b { text-align: right; font: 600 11.5px var(--mono);
+  .pk-expiry-row { display: block; padding-right: 2px; }
+  .pk-expiry-row > summary { display: grid; grid-template-columns: 64px minmax(80px, 1fr) 72px;
+    align-items: center; gap: 9px; min-height: 30px; cursor: pointer;
+    list-style: none; outline-offset: 2px; }
+  .pk-expiry-row > summary::-webkit-details-marker { display: none; }
+  .pk-expiry-row > summary > span { color: var(--ink-3); font-size: 11.5px; }
+  .pk-expiry-row > summary > b { text-align: right; font: 600 11.5px var(--mono);
     font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .pk-expiry-detail { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 7px 6px;
+    padding-left: 8px; border-left: 2px solid var(--line-soft); }
+  .pk-expiry-detail > div { display: flex; align-items: center; gap: 6px; font-size: 11.5px;
+    color: var(--ink-2); }
+  .pk-expiry-detail i { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 8px; }
+  .pk-expiry-detail b { font: 600 11.5px var(--mono); font-variant-numeric: tabular-nums;
+    color: var(--ink); }
+  .pk-expiry-detail span { color: var(--ink-3); }
   .pk-expiry-track { display: flex; align-items: stretch; gap: 2px; height: 9px;
     border-radius: 5px; background: var(--surface-2); overflow: hidden; }
   .pk-expiry-seg { display: block; min-width: 3px; height: 100%; cursor: default;
@@ -1362,7 +1373,7 @@ body.veil-open { overflow: hidden; }
           <div class="tbl-wrap">
             <table class="acc">
               <thead><tr>
-                <th>账号</th><th>已挂规则</th><th class="num">操作</th>
+                <th>账号</th><th class="num">积分</th><th>已挂规则</th><th class="num">操作</th>
               </tr></thead>
               <tbody id="mrAccBody"></tbody>
             </table>

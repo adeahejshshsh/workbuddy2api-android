@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -205,6 +206,13 @@ func (s *chatStatsReader) ContentBytes() int { return s.contentBytes }
 
 // Tokens 返回末帧 usage.completion_tokens 与是否缺失；无 usage 时 ok=false。
 func (s *chatStatsReader) Tokens() (int, bool) { return s.completionTokens, s.hasCompletionTokens }
+
+// Thinking 返回末帧 usage 里的思考 token 数（上游字段 completion_thinking_tokens，
+// 上游把思考算进 completion_tokens 里）与是否缺失。
+//
+// 用途：tok≈think 时正文几乎是空的（模型想完就收，客户端看到「说到一半」），
+// tok 远大于 think 才是真的答完了 —— 没有这两个数，事后无法区分这两类收尾。
+func (s *chatStatsReader) Thinking() (int, bool) { return s.thinkTokens, s.hasThink }
 
 // SawToolCalls 报告本流是否出现过非空 delta.tool_calls（issue #44 观测）。
 func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
@@ -610,6 +618,31 @@ func archiveContext(body []byte) json.RawMessage {
 		}
 	}
 	return b
+}
+
+// requestClientIP 提取入站请求的客户端 IP，供日志展示与入站黑名单判定共用。
+//
+// 代理头只在**直连对端是回环/私网**时才采信：常规部署的反代与网关同机（Caddy
+// 127.0.0.1）或同私网（Docker 桥接），此时 TCP 对端恒为反代、X-Forwarded-For 才是
+// 真实客户端。反过来，端口若被直连暴露，XFF 完全由对端自己填——无条件采信等于让
+// 黑名单可以被一行 header 绕过，也能让攻击者把任意 IP 塞进判定里栽赃。
+// shortcut: 公网另一端的反代（跨机 nginx/CDN 直连网关端口）会只看到反代地址，
+// 那种部署要把网关端口收回内网。
+func requestClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		// 不带端口的 RemoteAddr（httptest 常见）原样当作 IP。
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if fwd := upstream.ExtractClientIP(r); fwd != "" {
+			return fwd
+		}
+	}
+	return host
 }
 
 // clientIPForLog 提取用于日志展示的客户端 IP。
