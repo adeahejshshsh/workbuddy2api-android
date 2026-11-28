@@ -498,8 +498,13 @@ func main() {
 	up.SetCreditObserver(creditHist.Observe)
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
+	// 模型限流映射 tracker：面板与网关注入**同一个**实例 —— 面板上改完策略，
+	// 请求路径立即按新策略判定；否则会出现「页面显示超额、请求照样放行」。
+	modelLimits := newModelLimitsTracker(p, up, rec, live, cfg.StateFile)
+
 	pn := panel.New(panel.Config{
 		Pool:        p,
+		ModelLimits: modelLimits,
 		Balance:     bal, // 余额趋势采样记录器（nil 时该视图返回 501）
 		Usage:       rec,
 		RequestLog:  requestLog,
@@ -593,6 +598,7 @@ func main() {
 	h := server.NewHandler(server.Config{
 		Pool:           p,
 		Upstream:       up,
+		ModelLimits:    modelLimits,
 		APIKey:         cfg.APIKey,
 		Session:        sessRouter,
 		StickyCount:    sessCount,
