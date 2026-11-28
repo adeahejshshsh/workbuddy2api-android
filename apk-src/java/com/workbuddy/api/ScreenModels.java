@@ -6,7 +6,10 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -36,11 +39,28 @@ final class ScreenModels {
     private final PanelService svc;
     private final Handler ui;
 
-    /** 域筛选：all / cn / global（与网页 mdRealm 同一个维度）。 */
+    // 筛选与排序状态：一一对应网页 mdFilter 的字段（q / realm / cap / effort / promo / sort）。
+    // 全部为空 = 不筛。筛选只在本地内存里做，不重新拉接口（与网页 renderModels 一致）。
+    /** 搜索词：模型 ID / 名称 / 厂商 / 描述 / 标签，空格分词后逐个 AND。 */
+    private String q = "";
+    /** 域筛选：all / cn / global（网页 mdRealm）。 */
     private String realmFilter = "all";
+    /** 能力："" / tool / vision / reasoning / default（网页 mdCap）。 */
+    private String capFilter = "";
+    /** 档位："" / off / low..max（网页 mdEffort）。 */
+    private String effortFilter = "";
+    /** 价格："" / promo / free / discount（网页 mdPromo）。 */
+    private String promoFilter = "";
+    /** 排序：default / rate / context / output / name（网页 mdSort）。 */
+    private String sortMode = "default";
     /** 是否连「本池每个号都用不了」的模型一起列出（网页 ?all=1 的开关）。 */
     private boolean showAll = false;
     private List<PanelService.ModelInfo> all = new ArrayList<PanelService.ModelInfo>();
+    /** 搜索框的文本（重建工具条时还原，避免输一半被刷掉）。 */
+    private String qText = "";
+    /** 列表容器与计数文本：输入时只重绘列表，避免整页重建把焦点/键盘弄丢。 */
+    private LinearLayout host;
+    private TextView countText;
 
     ScreenModels(Console c) {
         this.c = c;
@@ -82,62 +102,301 @@ final class ScreenModels {
         });
     }
 
-    /** 工具条：域筛选 + 「含本池不可用」开关（对应网页的 mdRealm 与 ?all=1）。 */
+    /**
+     * 工具条：搜索框 + 筛选 + 排序 + 命中计数（对应网页 #mdFilter 那一整条）。
+     *
+     * 为什么不把域/能力/档位/价格都摊成一行 chip：手机上要横滑四次才看得全，而且
+     * 一改条件整条工具条就重排，手指位置全变。改成「搜索框常驻 + 两个按钮 + 计数」，
+     * 详细条件收进弹窗 —— 选项数量与网页完全一致，只是不再一次铺满屏宽。
+     */
     private View filterBar() {
+        LinearLayout box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, 0, 0, Theme.dp(a, Theme.S2));
+
+        final EditText et = new EditText(a);
+        et.setHint("搜索模型 ID / 名称 / 描述 / 厂商");
+        et.setTextSize(14f);
+        et.setSingleLine(true);
+        et.setTypeface(Theme.sans(a));
+        et.setText(qText);
+        et.setBackground(Theme.ripple(a,
+                Theme.outlined(a, Theme.OVERLAY_SOFT, Theme.R_CTRL, Theme.LINE, 1), Theme.RIPPLE));
+        et.setPadding(Theme.dp(a, Theme.S3), Theme.dp(a, Theme.S1), Theme.dp(a, Theme.S3), Theme.dp(a, Theme.S1));
+        et.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a1, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a1, int b, int c) { }
+            public void afterTextChanged(Editable s) {
+                qText = s == null ? "" : s.toString();
+                q = qText.trim().toLowerCase(Locale.US);
+                // 输入即筛（本地内存过滤，不打接口），与网页 120ms 防抖后的效果一致；
+                // 这里更直接：手机键盘逐字输入，任何延迟都会让人以为没生效。
+                if (host != null) renderList(host);
+            }
+        });
+        box.addView(et);
+
         HorizontalScrollView hs = new HorizontalScrollView(a);
         hs.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = new LinearLayout(a);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(0, 0, 0, Theme.dp(a, Theme.S2));
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, Theme.dp(a, Theme.S2), 0, 0);
         hs.addView(bar);
+        box.addView(hs);
 
-        bar.addView(chip("全部", "all", realmFilter));
-        bar.addView(chip("国内", "cn", realmFilter));
-        bar.addView(chip("国际", "global", realmFilter));
-
-        final TextView allChip = Theme.pill(a, "含本池不可用", showAll);
-        allChip.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                showAll = !showAll;
-                renderModels();
-            }
+        TextView filterBtn = Theme.pill(a, filterLabel(), !filtersActive());
+        filterBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openFilterSheet(); }
         });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+        bar.addView(filterBtn, pillLp());
+
+        TextView sortBtn = Theme.pill(a, "排序：" + sortLabel(sortMode), false);
+        sortBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openSortSheet(); }
+        });
+        bar.addView(sortBtn, pillLp());
+
+        if (filtersActive() || !"default".equals(sortMode)) {
+            TextView reset = Theme.pill(a, "重置", false);
+            reset.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { resetFilters(); }
+            });
+            bar.addView(reset, pillLp());
+        }
+
+        countText = Theme.text(a, "", 11.5f, Theme.INK3, 0);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = Theme.dp(a, Theme.S3);
-        bar.addView(allChip, lp);
-        return hs;
+        clp.leftMargin = Theme.dp(a, Theme.S3);
+        bar.addView(countText, clp);
+        return box;
     }
 
-    private View chip(String label, final String value, String cur) {
-        TextView v = Theme.pill(a, label, value.equals(cur));
-        v.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View view) {
-                realmFilter = value;
-                renderModels();
-            }
-        });
+    private LinearLayout.LayoutParams pillLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.rightMargin = Theme.dp(a, Theme.S2);
-        v.setLayoutParams(lp);
-        return v;
+        return lp;
+    }
+
+    /** 筛选按钮上的标签：有生效条件时显示条数，否则「筛选」。 */
+    private String filterLabel() {
+        int n = 0;
+        if (!"all".equals(realmFilter)) n++;
+        if (!capFilter.isEmpty()) n++;
+        if (!effortFilter.isEmpty()) n++;
+        if (!promoFilter.isEmpty()) n++;
+        if (showAll) n++;
+        return n == 0 ? "筛选" : "筛选 · " + n;
+    }
+
+    private boolean filtersActive() {
+        return !"all".equals(realmFilter) || !capFilter.isEmpty() || !effortFilter.isEmpty()
+                || !promoFilter.isEmpty() || showAll || !q.isEmpty();
+    }
+
+    private void resetFilters() {
+        q = ""; qText = ""; realmFilter = "all"; capFilter = ""; effortFilter = "";
+        promoFilter = ""; sortMode = "default"; showAll = false;
+        renderModels();
+    }
+
+    private static String sortLabel(String mode) {
+        if ("rate".equals(mode)) return "倍率低→高";
+        if ("context".equals(mode)) return "上下文大→小";
+        if ("output".equals(mode)) return "输出大→小";
+        if ("name".equals(mode)) return "ID A→Z";
+        return "上游默认";
+    }
+
+    /** 排序：五个选项与网页 mdSort 完全一致。 */
+    private void openSortSheet() {
+        final String[] values = {"default", "rate", "context", "output", "name"};
+        final String[] labels = {"上游默认顺序", "积分倍率 低 → 高", "上下文长度 大 → 小",
+                "最大输出 大 → 小", "模型 ID A → Z"};
+        int checked = 0;
+        for (int i = 0; i < values.length; i++) if (values[i].equals(sortMode)) { checked = i; break; }
+        Sheet.single(a, "排序方式", labels, checked, new Sheet.Pick() {
+            public void onPick(int idx) {
+                sortMode = values[idx];
+                renderModels();
+            }
+        });
+    }
+
+    /** 筛选弹窗：四组单选 + 一个开关，点「应用」才生效。 */
+    private void openFilterSheet() {
+        LinearLayout col = Theme.column(a);
+        final String[] pick = {realmFilter, capFilter, effortFilter, promoFilter};
+        final boolean[] inclDenied = {showAll};
+        final List<List<TextView>> groups = new ArrayList<List<TextView>>();
+
+        addGroup(col, groups, "域", new String[]{"all", "cn", "global"},
+                new String[]{"全部域", "国内版 CN", "国际版 Global"}, pick, 0);
+        addGroup(col, groups, "能力", new String[]{"", "tool", "vision", "reasoning", "default"},
+                new String[]{"全部", "工具调用", "视觉", "思考", "默认模型"}, pick, 1);
+        addGroup(col, groups, "思考档位",
+                new String[]{"", "off", "low", "medium", "high", "xhigh", "max"},
+                new String[]{"全部", "可关思考", "low", "medium", "high", "xhigh", "max"}, pick, 2);
+        addGroup(col, groups, "价格", new String[]{"", "promo", "free", "discount"},
+                new String[]{"全部", "有折扣 / 限时免费", "限时免费", "打折（非免费）"}, pick, 3);
+
+        final CheckBox tier = new CheckBox(a);
+        tier.setText("显示等级不支持的模型");
+        tier.setChecked(inclDenied[0]);
+        tier.setTextSize(12.5f);
+        tier.setTextColor(Theme.INK2);
+        tier.setPadding(0, Theme.dp(a, Theme.S3), 0, 0);
+        tier.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                inclDenied[0] = checked;
+            }
+        });
+        col.addView(tier);
+
+        Sheet.custom(a, "筛选", col, "应用", new Runnable() {
+            public void run() {
+                realmFilter = pick[0];
+                capFilter = pick[1];
+                effortFilter = pick[2];
+                promoFilter = pick[3];
+                showAll = inclDenied[0];
+                renderModels();
+            }
+        });
+    }
+
+    /** 一组 chip：点一个立刻换选中态（不等「应用」），便于连续调多个条件。 */
+    private void addGroup(LinearLayout col, List<List<TextView>> groups, String label,
+                          final String[] values, final String[] labels,
+                          final String[] pick, final int idx) {
+        col.addView(Theme.label(a, label));
+        HorizontalScrollView hs = new HorizontalScrollView(a);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, Theme.dp(a, Theme.S1), 0, 0);
+        hs.addView(row);
+        col.addView(hs);
+        final List<TextView> chips = new ArrayList<TextView>();
+        for (int i = 0; i < values.length; i++) {
+            final int k = i;
+            final TextView chip = Theme.pill(a, labels[i], values[i].equals(pick[idx]));
+            chip.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    pick[idx] = values[k];
+                    for (int j = 0; j < chips.size(); j++) setPillOn(chips.get(j), j == k);
+                }
+            });
+            chips.add(chip);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = Theme.dp(a, Theme.S2);
+            row.addView(chip, lp);
+        }
+        groups.add(chips);
+    }
+
+    /** 就地切换 pill 的选中样式（Theme.pill 的选中态是构造时定死的，这里重设一遍）。 */
+    private void setPillOn(TextView v, boolean on) {
+        v.setTextColor(on ? Theme.ON_ACCENT : Theme.INK2);
+        v.setBackground(on ? Theme.round(a, Theme.ACCENT, Theme.R_PILL)
+                : Theme.ripple(a, Theme.outlined(a, Theme.OVERLAY_SOFT, Theme.R_PILL, Theme.LINE, 1),
+                        Theme.RIPPLE));
+    }
+
+    // ── 筛选与排序（与网页 mdMatch / mdSortList 一一对应，包括判定顺序）──────────
+
+    /** 参与关键字搜索的字段：ID / 名称 / 厂商 / 描述 / 标签，拼成一个串再做 AND 分词。 */
+    private static String searchText(PanelService.ModelInfo m) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : new String[]{m.id, m.name, m.vendor, m.description, m.tags}) {
+            if (part != null && !part.isEmpty()) sb.append(part).append(' ');
+        }
+        return sb.toString().toLowerCase(Locale.US);
     }
 
     private boolean match(PanelService.ModelInfo m) {
+        if (!q.isEmpty()) {
+            String text = searchText(m);
+            // 空格分词后逐个匹配：多关键词是 AND（网页同口径，便于「cn 视觉」这类组合查询）。
+            for (String kw : q.split("\\s+")) {
+                if (kw.isEmpty()) continue;
+                if (!text.contains(kw)) return false;
+            }
+        }
         if (!"all".equals(realmFilter)) {
             String realm = m.id.contains(":") ? m.id.substring(0, m.id.indexOf(':')) : "";
             if (!realmFilter.equals(realm)) return false;
         }
+        if ("tool".equals(capFilter) && !m.tools) return false;
+        if ("vision".equals(capFilter) && !m.images) return false;
+        if ("reasoning".equals(capFilter) && !m.reasoning) return false;
+        if ("default".equals(capFilter) && !m.isDefault) return false;
+        if ("off".equals(effortFilter)) {
+            if (!m.canDisableThinking) return false;
+        } else if (!effortFilter.isEmpty() && !m.efforts.contains(effortFilter)) {
+            return false;
+        }
+        if ("promo".equals(promoFilter) && !m.hasPromoFactor && TextUtils.isEmpty(m.promoLabel)) return false;
+        if ("free".equals(promoFilter) && !(m.hasPromoFactor && m.promoFactor == 0)) return false;
+        if ("discount".equals(promoFilter) && !(m.hasPromoFactor && m.promoFactor > 0)) return false;
         return true;
     }
 
+    /** 倍率排序值：有优惠价用优惠价，否则用牌价；取不到排最后（网页返回 Infinity 同义）。 */
+    private static double rateValue(PanelService.ModelInfo m) {
+        double raw = m.hasPromo() ? m.promoCredits : m.credits;
+        return raw > 0 ? raw : Double.MAX_VALUE;
+    }
+
+    /** 排序：返回新列表，不改动 all 的原始（上游）顺序，便于「重置」回到默认。 */
+    private List<PanelService.ModelInfo> sorted(List<PanelService.ModelInfo> list) {
+        List<PanelService.ModelInfo> out = new ArrayList<PanelService.ModelInfo>(list);
+        if ("rate".equals(sortMode)) {
+            java.util.Collections.sort(out, new java.util.Comparator<PanelService.ModelInfo>() {
+                public int compare(PanelService.ModelInfo x, PanelService.ModelInfo y) {
+                    return Double.compare(rateValue(x), rateValue(y));
+                }
+            });
+        } else if ("context".equals(sortMode)) {
+            java.util.Collections.sort(out, new java.util.Comparator<PanelService.ModelInfo>() {
+                public int compare(PanelService.ModelInfo x, PanelService.ModelInfo y) {
+                    return Long.compare(y.contextLength, x.contextLength);
+                }
+            });
+        } else if ("output".equals(sortMode)) {
+            java.util.Collections.sort(out, new java.util.Comparator<PanelService.ModelInfo>() {
+                public int compare(PanelService.ModelInfo x, PanelService.ModelInfo y) {
+                    return Long.compare(y.maxOutputTokens, x.maxOutputTokens);
+                }
+            });
+        } else if ("name".equals(sortMode)) {
+            java.util.Collections.sort(out, new java.util.Comparator<PanelService.ModelInfo>() {
+                public int compare(PanelService.ModelInfo x, PanelService.ModelInfo y) {
+                    return x.id.compareToIgnoreCase(y.id);
+                }
+            });
+        }
+        return out;
+    }
+
     private void renderList(LinearLayout list) {
+        host = list; // 搜索框输入时要直接重绘这块（不走整页重建，键盘不会掉）
         list.removeAllViews();
         List<PanelService.ModelInfo> shown = new ArrayList<PanelService.ModelInfo>();
         for (PanelService.ModelInfo m : all) if (match(m)) shown.add(m);
+        shown = sorted(shown);
+        // 计数与网页 #mdCount 同文案：未筛时「N 个模型」，筛过「命中 M / N 个模型」。
+        if (countText != null) {
+            countText.setText(all.isEmpty() ? ""
+                    : (shown.size() != all.size()
+                        ? "命中 " + shown.size() + " / " + all.size() + " 个模型"
+                        : all.size() + " 个模型"));
+        }
         if (shown.isEmpty()) {
-            list.addView(Theme.empty(a, "没有可用模型"));
+            list.addView(Theme.empty(a, filtersActive() ? "没有符合筛选条件的模型（可点「重置」）" : "没有可用模型"));
             return;
         }
         list.addView(summary(shown));
