@@ -37,6 +37,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -436,14 +437,10 @@ func orNone(s string) string {
 	return s
 }
 
+// clip 截断探针回执（会进面板的额度窗口表）：按 rune 切，中文不被劈开。
 func clip(s string) string {
-	// 按 rune 截断（审查 P-25）：按字节切会把中文报文切成乱码（`s[:200]` 可能落在
-	// 多字节字符中间）。同仓 logfmt.Truncate 有同款实现，这里保持一致。
-	const maxRunes = 200
-	if r := []rune(s); len(r) > maxRunes {
-		return string(r[:maxRunes])
-	}
-	return s
+	// 与 logfmt 同口径：按字节上限截断，切点回退到 UTF-8 边界（中文不被劈开）。
+	return logfmt.Truncate(s, 200)
 }
 
 // noteWindowProbeLockSkip 记录一次「因族锁被占用而跳过」并节流告警（W4-02）。

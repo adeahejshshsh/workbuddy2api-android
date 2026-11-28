@@ -796,6 +796,255 @@ process.stdout.write(JSON.stringify({
 }
 
 // TestAppJSCollectConfigClearable 钉住 collectConfig 的空串语义。
+// 到期分布每行是 <details>：summary 里仍是色条 + 该日合计，展开后逐段给出
+// 账号 / 来源 / 金额 / 到期时间（issue #294：段宽接近时肉眼分不出 27 和 30）。
+func TestAppJSExpiryRowsExpandToAmounts(t *testing.T) {
+	nodeBin(t) // 受限环境里 node 需要 linker 代跑，nodeBin 会配好 nodeExec/nodePrefix
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const PK_ACCOUNT_COLORS');
+const end = src.indexOf('function pkDetailCompare');
+if (start < 0 || end < 0) throw new Error('expiry render functions not found');
+const host = { innerHTML: '' };
+const ctx = {
+  Date, Math, Number, String, Map, Array, Object, isFinite,
+  $: () => host,
+  esc: s => String(s),
+  fmtTok: n => String(n),
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nthis.renderExpiryDistribution = renderExpiryDistribution;', ctx);
+const day = 86400000, now = 100000;
+ctx.renderExpiryDistribution([
+  { uid: 'a', nickname: 'acct-a', remain: 100, packages: [
+    { name: 'soon-a', remain: 30, expires_at: now + day },
+    { name: 'later', remain: 70, expires_at: now + 7 * day },
+  ] },
+  { uid: 'b', nickname: 'acct-b', remain: 55, packages: [
+    { name: 'soon-b', remain: 20, expires_at: now + day },
+  ] },
+], now);
+const html = host.innerHTML;
+process.stdout.write(JSON.stringify({
+  rows: (html.match(/<details class="pk-expiry-row">/g) || []).length,
+  summaries: (html.match(/<\/summary>/g) || []).length,
+  details: (html.match(/class="pk-expiry-detail"/g) || []).length,
+  lines: (html.match(/<div><i style="background:[^"]+"><\/i><b>/g) || []).length,
+  amounts: ['<b>30</b>', '<b>20</b>', '<b>70</b>'].filter(s => html.includes(s)).length,
+  names: ['acct-a', 'acct-b'].filter(s => html.includes(s)).length,
+  totalStillThere: html.includes('<b>50</b>') && html.includes('<b>70</b>'),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "expiry-rows-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := nodeCmd(f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expiry rows node test failed: %v\n%s", err, out)
+	}
+	const want = `{"rows":2,"summaries":2,"details":2,"lines":3,"amounts":3,"names":2,"totalStillThere":true}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("expiry rows=%s want %s", out, want)
+	}
+}
+
+func TestLogoutWired(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	if !strings.Contains(rec.Body.String(), `id="btnLogout"`) {
+		t.Error(`index.html 缺少登出按钮 id="btnLogout"`)
+	}
+	js, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(js)
+	if !strings.Contains(src, "$('btnLogout')") {
+		t.Error("app.js 未绑定 $('btnLogout')：按钮点了不会有反应")
+	}
+	if !strings.Contains(src, "localStorage.removeItem(LS_KEY)") {
+		t.Error("登出必须清掉本地密钥（LS_KEY），否则刷新后仍免密进入面板")
+	}
+}
+
+// 积分扣除维度的格式必须稳定，且缺样本/缺匹配 Token 时不能伪造比例。
+
+func TestQrowShowsCodeAndTitle(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	harness := `const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function extractFn(name) {
+  const sig = 'function ' + name + '(';
+  const start = src.indexOf(sig);
+  if (start < 0) throw new Error('missing ' + name);
+  let i = src.indexOf('{', start);
+  let depth = 0, inStr = '';
+  for (; i < src.length; i++) {
+    const c = src[i];
+    if (inStr) {
+      if (c === '\\') { i++; continue; }
+      if (c === inStr) inStr = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === String.fromCharCode(96)) { inStr = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+  }
+  throw new Error('unclosed ' + name);
+}
+const GROWTH_TITLES = {};
+const ST_WORDS = { done: '完成', scan: '待执行' };
+function esc(s) { return String(s == null ? '' : s); }
+eval(extractFn('taskProgressLabel'));
+eval(extractFn('qrowHTML'));
+eval(extractFn('groupsFromQueue'));
+const groups = groupsFromQueue([{ uid: 'u', nickname: 'n', kind: 'growth', code: 'Sequential_Tasks_4', title: '创建 1 个定时任务', status: 'done', message: 'm' }]);
+const html = qrowHTML(groups[0].rows[0]);
+const name = html.split('class="t">')[1].split('<')[0];
+if (!html.includes('>Sequential_Tasks_4<') || name !== '创建 1 个定时任务') {
+  console.log('FAIL', name, html);
+  process.exit(1);
+}
+const bare = qrowHTML({ code: 'black_cat', status: 'done' });
+const bareName = bare.split('class="t">')[1].split('<')[0];
+if (bareName !== 'black_cat') {
+  console.log('FAIL fallback', bareName);
+  process.exit(1);
+}
+console.log('OK');
+`
+	hf, err := os.CreateTemp(t.TempDir(), "qrow-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hf.WriteString(harness); err != nil {
+		t.Fatal(err)
+	}
+	hf.Close()
+	cmd := exec.Command(node, hf.Name(), "app.js")
+	cmd.Dir = "."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("qrow title check: %v\n%s", err, out)
+	}
+}
+
+// TestIndexHTMLConfigInputsUnique 表单里每个 name 只能出现一次。
+//
+// 为什么需要：配置表单是「按 name 取值」的（collectConfig 遍历 CFG_MAP → elements[name]），
+// 同名输入框会静默互相覆盖（DOM 里靠后的赢），页面上看着像两个独立选项、实际只生效一个——
+// 本仓库已经犯过两次（成长任务队列整行被重复插入）。这里把它挡在 CI。
+
+func TestIndexHTMLConfigInputsUnique(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	body := rec.Body.String()
+
+	re := regexp.MustCompile(`<input[^>]*>`)
+	nameRe := regexp.MustCompile(`\sname="([^"]+)"`)
+	typeRe := regexp.MustCompile(`\stype="([^"]+)"`)
+	seen := map[string]int{}
+	for _, tag := range re.FindAllString(body, -1) {
+		nm, ty := nameRe.FindStringSubmatch(tag), typeRe.FindStringSubmatch(tag)
+		// radio 组靠同名互斥，重复是正确写法；其余同名会互相覆盖。
+		if nm == nil || (ty != nil && ty[1] == "radio") {
+			continue
+		}
+		seen[nm[1]]++
+	}
+	if len(seen) == 0 {
+		t.Fatal("no named inputs found in index.html")
+	}
+	for name, n := range seen {
+		if n > 1 {
+			t.Errorf("input name=%q 出现 %d 次（同名会互相覆盖，只保留一个）", name, n)
+		}
+	}
+}
+
+// TestAppJSIdsExistInHTML 钉住「app.js 里 $('id') 引用的字面 id 必须在 index.html 里存在」。
+// 为什么需要：元素缺失时 $('x').innerHTML = ... 抛 TypeError，而 loadLogs 这类函数把它吞在
+// try/catch 里 —— 症状是整块视图静默空白（运行日志在合并 PR #87 时就丢过一次），
+// 而所有 Go 测试与 JS 语法检查全绿。
+func TestAppJSIdsExistInHTML(t *testing.T) {
+	app, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, m := range regexp.MustCompile(`\$\('([A-Za-z0-9_-]+)'\)`).FindAllStringSubmatch(string(app), -1) {
+		n++
+		if !strings.Contains(string(html), `id="`+m[1]+`"`) {
+			t.Errorf("app.js 引用的 id 在 index.html 里不存在: %s", m[1])
+		}
+	}
+	if n == 0 {
+		t.Fatal("没有从 app.js 里扫到任何 id 引用，正则可能失效")
+	}
+}
+
+// TestUsageChartSingleLegend 钉住「Token 时序」卡头只有一条图例、四个项目各出现一次。
+//
+// 为什么需要：合并上游 PR #87 时，排版重构版的图例（prompt/completion·均值）与 fork
+// 的图例（prompt/completion/缓存命中率）两条被同时留下 —— 同一张图上并排两套重复条目，
+// 用户读到「prompt completion 缓存命中率」和「prompt completion 均值」两种口径，无从
+// 判断该信哪个。图例是纯静态 HTML：Go 测试与 JS 语法检查全绿，浏览器也不报错，回归
+// 只能靠这条断言拦。
+func TestUsageChartSingleLegend(t *testing.T) {
+	html, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(html)
+	// 定位「Token 时序」那张图的卡头：页面上有多个 .uschart-hd（余额趋势也用同一套样式），
+	// 只按 class 找会命中第一个（余额水位），导致图例断言永远看到 0 项 ——
+	// 20261021 把「余额趋势」视图插到它前面时即踩到。改用「Token 时序」这个标签文本锚定。
+	start := strings.Index(body, `class="uschart-hd">`)
+	if start < 0 {
+		t.Fatal("index.html 里没有 uschart-hd 卡头")
+	}
+	// 从每个 uschart-hd 开始找，选取其片段里含「Token 时序」的那个
+	for {
+		end := strings.Index(body[start:], "</div>")
+		if end < 0 {
+			t.Fatal("uschart-hd 卡头没有闭合的 </div>")
+		}
+		if strings.Contains(body[start:start+end], "Token 时序") {
+			hd := body[start : start+end]
+			if n := strings.Count(hd, `class="legend"`); n != 1 {
+				t.Errorf("Token 时序卡头应只有 1 条图例，实际 %d 条（重复图例=同一张图两种口径）", n)
+			}
+			for _, item := range []string{"prompt", "completion", "缓存命中率", "均值"} {
+				if n := strings.Count(hd, item); n != 1 {
+					t.Errorf("图例项 %q 在卡头出现 %d 次，应为 1 次", item, n)
+				}
+			}
+			return
+		}
+		next := strings.Index(body[start+1:], `class="uschart-hd">`)
+		if next < 0 {
+			t.Fatal("未找到「Token 时序」卡头")
+		}
+		start = start + 1 + next
+	}
+}
+
+// TestAppJSCollectConfigClearable 钉住 collectConfig 的空串语义（吸收上游 10e17ef）。
 //
 // 覆盖型字段（user_agent / prompt_file）空串必须照发：漏发会让面板显示"已保存"
 // 而 config.json 里的值没变（issue #102 附带发现 2）。

@@ -28,7 +28,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -1408,16 +1407,13 @@ func videoProgress(state upstream.VideoTaskState) int {
 
 // clipText 截断超长文本（错误信息里带上游原文时用，避免把整段回执刷进日志）。
 //
-// 按 rune 边界回退（审查 W3C8-09）：此前直接 s[:n]，n 落在多字节字符中间时会产出非法
-// UTF-8，日志乱码、下游 JSON 编码还会把它替换成 U+FFFD（错误信息里出现「」）。
+// 按 rune 边界切（审查 W3C8-09 / 上游同口径）：上游回执常是中文，按字节硬切会把
+// 最后一个汉字劈成半个序列，日志乱码、下游 JSON 编码再把它替换成 U+FFFD。
 func clipText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "…"
+	return logfmt.Truncate(s, n) + "…"
 }
 
 // mediaResponseContentType 把上游的 Content-Type 收口成「可以安全回写给浏览器」的值。

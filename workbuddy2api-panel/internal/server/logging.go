@@ -206,6 +206,13 @@ func (s *chatStatsReader) ContentBytes() int { return s.contentBytes }
 // Tokens 返回末帧 usage.completion_tokens 与是否缺失；无 usage 时 ok=false。
 func (s *chatStatsReader) Tokens() (int, bool) { return s.completionTokens, s.hasCompletionTokens }
 
+// Thinking 返回末帧 usage 里的思考 token 数（上游字段 completion_thinking_tokens，
+// 上游把思考算进 completion_tokens 里）与是否缺失。
+//
+// 用途：tok≈think 时正文几乎是空的（模型想完就收，客户端看到「说到一半」），
+// tok 远大于 think 才是真的答完了 —— 没有这两个数，事后无法区分这两类收尾。
+func (s *chatStatsReader) Thinking() (int, bool) { return s.thinkTokens, s.hasThink }
+
 // SawToolCalls 报告本流是否出现过非空 delta.tool_calls（issue #44 观测）。
 func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
 
