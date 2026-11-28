@@ -126,11 +126,27 @@ final class PanelService {
         final List<Point> series = new ArrayList<Point>();
     }
 
+    /**
+     * 「模型与档位」一行。
+     *
+     * 字段与网页面板同源：GET /panel/api/models（?all=1 时连「本池每个号都用不了」的
+     * 模型一起返回并打 tier_denied）。壳侧**不做任何推断** —— 价格口径、档位列表、
+     * 网关实际会注入的档位全部由后端算好，否则手机与网页会各说一套。
+     */
     static final class ModelInfo {
-        String id = "", name = "", tags = "";
-        double credits, promoCredits;
-        boolean reasoning, images, tools;
-        boolean hasPromo() { return promoCredits > 0 && promoCredits < credits; }
+        String id = "", name = "", description = "", vendor = "", tier = "", tags = "";
+        String promoLabel = "", promoNote = "";
+        String defaultEffort = "", gatewayEffort = "", busy = "";
+        double credits, promoCredits, promoFactor;
+        boolean hasPromoFactor;
+        boolean reasoning, images, tools, canDisableThinking, onlyReasoning, isDefault;
+        boolean gatewayPolicyEnabled = true;
+        boolean hidden, tierDenied, imageGeneration;
+        long contextLength, maxOutputTokens;
+        final List<String> efforts = new ArrayList<String>();
+
+        /** 生效价与牌价不同（限时优惠）时才算有优惠。 */
+        boolean hasPromo() { return hasPromoFactor && promoCredits > 0; }
     }
 
     /**
@@ -421,8 +437,9 @@ final class PanelService {
     }
 
     // ── 模型开关 ───────────────────────────────────────────────────────────
-    void models(final Cb<List<ModelInfo>> cb) {
-        PanelApi.get(ctx, "/panel/api/models", new PanelApi.Cb() {
+    /** 模型与档位。showAll=true 时连「本池每个号都用不了」的模型也返回（带 tier_denied）。 */
+    void models(final boolean showAll, final Cb<List<ModelInfo>> cb) {
+        PanelApi.get(ctx, "/panel/api/models" + (showAll ? "?all=1" : ""), new PanelApi.Cb() {
             public void ok(JSONObject o) {
                 List<ModelInfo> out = new ArrayList<ModelInfo>();
                 JSONArray arr = o.optJSONArray("models");
@@ -430,19 +447,72 @@ final class PanelService {
                     JSONObject m = arr.optJSONObject(i);
                     if (m == null) continue;
                     ModelInfo mi = new ModelInfo();
-                    mi.id = m.optString("id"); mi.name = m.optString("name", mi.id);
+                    mi.id = m.optString("id");
+                    mi.name = m.optString("name", mi.id);
+                    mi.description = m.optString("description");
+                    mi.vendor = m.optString("vendor");
+                    mi.tier = m.optString("tier");
                     mi.tags = m.optString("tags");
                     mi.credits = m.optDouble("credits", 0);
                     mi.promoCredits = m.optDouble("promo_credits", 0);
+                    if (m.has("promo_factor")) { mi.promoFactor = m.optDouble("promo_factor", 0); mi.hasPromoFactor = true; }
+                    mi.promoLabel = m.optString("promo_label");
+                    mi.promoNote = m.optString("promo_note");
                     mi.reasoning = m.optBoolean("supports_reasoning");
                     mi.images = m.optBoolean("supports_images");
                     mi.tools = m.optBoolean("supports_tool_call");
+                    mi.canDisableThinking = m.optBoolean("can_disable_thinking");
+                    mi.onlyReasoning = m.optBoolean("only_reasoning");
+                    mi.isDefault = m.optBoolean("is_default");
+                    mi.defaultEffort = m.optString("default_effort");
+                    mi.gatewayEffort = m.optString("gateway_effort");
+                    mi.busy = m.optString("busy");
+                    mi.hidden = m.optBoolean("hidden");
+                    mi.tierDenied = m.optBoolean("tier_denied");
+                    mi.imageGeneration = m.optBoolean("image_generation");
+                    mi.contextLength = m.optLong("context_length", 0);
+                    mi.maxOutputTokens = m.optLong("max_output_tokens", 0);
+                    if (m.has("gateway_policy_enabled")) mi.gatewayPolicyEnabled = m.optBoolean("gateway_policy_enabled", true);
+                    JSONArray ef = m.optJSONArray("supported_efforts");
+                    for (int k = 0; ef != null && k < ef.length(); k++) {
+                        String e = ef.optString(k);
+                        if (e != null && e.length() > 0) mi.efforts.add(e);
+                    }
                     out.add(mi);
                 }
                 cb.ok(out);
             }
             public void fail(String msg) { cb.fail(msg); }
         });
+    }
+
+    /** 兼容旧调用：默认只要「本池有号能用」的模型。 */
+    void models(final Cb<List<ModelInfo>> cb) { models(false, cb); }
+
+    /** 下游可见性：POST model_hidden（关掉 = /v1/models 不列 + 点名调用直接拒绝，热生效）。 */
+    void setModelHidden(String id, boolean hidden, final Cb<Boolean> cb) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("id", id);
+            body.put("hidden", hidden);
+            post("/panel/api/model_hidden", body, new Cb<String>() {
+                public void ok(String s) { cb.ok(true); }
+                public void fail(String msg) { cb.fail(msg); }
+            });
+        } catch (Throwable t) { cb.fail(String.valueOf(t)); }
+    }
+
+    /** 网关思考档位：POST model_effort（写进 config 的思考档位策略，热生效）。 */
+    void setModelEffort(String id, String effort, final Cb<Boolean> cb) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("id", id);
+            body.put("effort", effort);
+            post("/panel/api/model_effort", body, new Cb<String>() {
+                public void ok(String s) { cb.ok(true); }
+                public void fail(String msg) { cb.fail(msg); }
+            });
+        } catch (Throwable t) { cb.fail(String.valueOf(t)); }
     }
 
     /**
