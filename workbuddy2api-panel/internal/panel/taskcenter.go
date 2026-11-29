@@ -1066,12 +1066,8 @@ dispatchVouchers:
 			}()
 			it := row{UID: a.UID, Nickname: a.NicknameValue()}
 			switch {
-				case a.IsGlobal():
+			case a.IsGlobal():
 				it.Err = "global realm（无开学季活动）"
-			// 令牌是企业切换会话排在定性之前：override=personal 只改我们的定性，
-			// 改不了上游按令牌的判定，说成「无个人身份」会让人以为是账号类型问题。
-			case a.IsEnterpriseToken():
-				it.Err = "令牌来自企业切换会话（token_source=enterprise_switch），需重新登录个人会话"
 			case !a.SupportsPersonalEndpoints():
 				it.Err = "该账号无个人账号身份（企业版 / 静态 API Key）"
 			case a.IsEnterpriseSession():
