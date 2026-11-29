@@ -1,5 +1,43 @@
 # 变更记录
 
+## v1.35.25（2026-11-29）
+
+> 修复 v1.35.24 的误判：把令牌的签发渠道（`token_source=enterprise_switch`）当成
+> 「企业上下文」，导致正常个人号的任务动作被关掉、还挂红色「企业会话」标签。
+> 版本 `1.35.24` → `1.35.25`（versionCode `13524` → `13525`）。
+
+### 修复：`token_source=enterprise_switch` 被当成「企业上下文」，误废正常个人号
+
+上一版（v1.35.24）拿令牌里的 `token_source=enterprise_switch` 当「企业上下文」的判据，
+于是在 `accountTasks` 里把 `accept/claim/automate` 全关掉、任务入口回 501、调度器跳过
+行为类任务，账号行还挂了一个红色「企业会话」标签。**这个判据是错的。**
+
+实测（2026-11-29，用户反馈的 `137****3085` / `79d733eb-…`，CN 个人号、`enterpriseId=""`、
+令牌带 `enterprise_switch`）：
+
+| 请求 | 上游响应 |
+|---|---|
+| `GET /accounts/{uid}/tasks` | 200，正常返回任务列表（`RichMeow_Chat` 等） |
+| `POST …/tasks/accept` `{"task_codes":["RichMeow_Chat"]}` | `{"ok":true}` |
+| `POST …/tasks/claim` 同一任务 | `{"ok":true,"already_claimed":true}` |
+
+上游**完全正常受理**。令牌的**签发渠道**不是账号类型 —— 拿它当判据，等于凭一个字段的
+猜测把一批正常号静默废掉，而用户改「强制个人」也改不回来（改定性只覆盖账号定性这一层，
+不覆盖我加的那条新判据），所以他看到的是「我改了，还是说我是企业版」。
+
+改法（全部回退，并留测试钉住）：
+
+- `Auth.IsEnterpriseSession()` **只看账号定性**（`IsEnterprise()`：`enterpriseId` /
+  `accountType` / 人工 override）。`token_source` 不再参与任何判定。
+- `accountTasks` 的能力位只看国际区；不再因为令牌来源关掉动作。
+- `taskcenter` 去掉该分支与顺序调整。
+- 网页面板与原生壳**删除「企业会话」标签**；壳侧签到的 global 门控保留（那是真实限制）。
+- `Status.EnterpriseSession` 字段保留，但降级为**纯观测**（注释写明不参与判定），
+  排障时能看出令牌是怎么来的。
+- 新增 `TestEnterpriseSwitchTokenDoesNotBlockTasks`：带该字段的 CN 号，能力位必须全开、
+  文案不得出现「企业」；`TestEnterpriseSwitchTokenIsNotEnterpriseSession` 钉住
+  「令牌事实可观测、但不构成企业上下文」。
+
 ## v1.35.24（2026-11-28）
 
 > 同步上游 2026-11-27 批次（24 条）+ 新增模型限流映射（面板与原生壳）+ 壳侧「模型与档位」

@@ -135,29 +135,39 @@ func TestNormalizeEnterpriseOverride(t *testing.T) {
 // TestPersonalOverrideBypassesEnterpriseSession 「企业切换会话」是第二层判据：
 // 只覆盖 IsEnterprise() 不够——面板改成个人版后任务面板仍回「企业上下文」，
 // 用户看到的就是「我改了但没用」（实测反馈）。
-func TestPersonalOverrideBypassesEnterpriseSession(t *testing.T) {
+func TestEnterpriseSwitchTokenIsNotEnterpriseSession(t *testing.T) {
 	// 构造 token_source=enterprise_switch 的合成 JWT（不校验签名）。
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"token_source":"enterprise_switch"}`))
 	tok := "h." + payload + ".s"
 
-	a := &Auth{UID: "u9", AccessToken: tok}
-	if !a.IsEnterpriseSession() {
-		t.Fatal("前置：企业切换令牌应判企业上下文")
-	}
+	a := &Auth{UID: "u9", AccessToken: tok, EnterpriseID: ""}
+	// **令牌事实**照旧能观测到。
 	if !a.IsEnterpriseToken() {
-		t.Fatal("前置：IsEnterpriseToken 应为 true")
+		t.Fatal("IsEnterpriseToken 应反映 token_source=enterprise_switch")
+	}
+	// **账号上下文**只看定性：令牌签发渠道不等于账号类型。
+	//
+	// 这条断言是从错误里改回来的：此前 IsEnterpriseSession 把 token_source 也当判据，
+	// 于是任务入口回 501、调度器跳过行为类任务。2026-11-29 对一个带该字段的 CN 个人号
+	// 实测上游：accept → {"ok":true}、claim → already_claimed，上游完全正常受理。
+	if a.IsEnterpriseSession() {
+		t.Fatal("令牌带 enterprise_switch 不等于企业上下文（实测上游正常受理成长任务）")
+	}
+	// 人工定性为企业版时仍然生效（定性才是判据）。
+	a.EnterpriseOverride = "enterprise"
+	if !a.IsEnterpriseSession() {
+		t.Fatal("强制企业版后应判企业上下文")
 	}
 	a.EnterpriseOverride = "personal"
 	if a.IsEnterpriseSession() {
-		t.Fatal("强制个人后不该再判企业上下文")
+		t.Fatal("强制个人版后不该判企业上下文")
 	}
-	// 令牌事实本身不变（告警仍能看见）。
 	if !a.IsEnterpriseToken() {
 		t.Fatal("IsEnterpriseToken 只反映令牌，不受覆盖影响")
 	}
-	// 自动判定（无覆盖）时行为不变。
-	a.EnterpriseOverride = ""
-	if !a.IsEnterpriseSession() {
-		t.Fatal("无覆盖时应回到企业上下文")
+	// 真企业号（enterpriseId 非空）无覆盖时应判企业上下文。
+	b := &Auth{UID: "e1", EnterpriseID: "ent-1"}
+	if !b.IsEnterpriseSession() {
+		t.Fatal("enterpriseId 非空应判企业上下文")
 	}
 }

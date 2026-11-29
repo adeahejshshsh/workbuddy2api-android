@@ -1239,20 +1239,23 @@ func sweepStaleTemps(dir string) {
 //
 // 每次现解码 JWT（RefreshToken 会整体换发，企业切换状态可能翻转；解码只是一次
 // base64 + 小 JSON，成本可忽略）。
+// IsEnterpriseSession 账号是否处于「企业上下文」（没有个人成长体系）。
+//
+// **只看账号定性（IsEnterprise），不看令牌的 token_source。**
+//
+// 这里踩过一个代价很大的坑：此前把 `token_source=enterprise_switch` 也当判据，
+// 理由是「这类会话上游会静默丢弃」。2026-11-29 对一个带该字段的 CN 个人号实测上游：
+// accept → `{"ok":true}`、claim → `already_claimed`，上游完全正常受理——令牌的
+// **签发渠道**不等于账号类型，那个理由从未被验证过，却让任务入口直接 501、
+// 调度器跳过行为类任务，等于凭一个字段的猜测静默废掉一批正常号。
+//
+// 令牌来源仍可用 IsEnterpriseToken() 单独观测（Status.EnterpriseSession 用它），
+// 但**不参与任何判定**。
 func (a *Auth) IsEnterpriseSession() bool {
 	if a == nil {
 		return false
 	}
-	// 人工定性为个人版时，连「企业切换会话」这一层也一并覆盖：否则面板上把账号
-	// 改成个人版后，任务面板仍然回「企业上下文账号不参与成长任务」——用户看到的是
-	// 「我改了但没用」。定性是人对上游字段的否决，不该被 token_source 再否决一次。
-	if NormalizeEnterpriseOverride(a.EnterpriseOverrideValue()) == "personal" { // 审查 W2-C2-20：加锁读
-		return false
-	}
-	if a.IsEnterprise() {
-		return true
-	}
-	return jwtTokenSource(a.AccessTokenValue()) == "enterprise_switch"
+	return a.IsEnterprise()
 }
 
 // IsEnterpriseToken 令牌本身是否来自企业切换会话（token_source=enterprise_switch）。

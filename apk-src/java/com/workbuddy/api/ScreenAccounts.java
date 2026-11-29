@@ -525,10 +525,6 @@ final class ScreenAccounts {
         // 拒时用户最容易读成「把我当企业版了」—— 那是完全不同的处置方向。
         if (s.isGlobal()) head.addView(Theme.tag(a, "国际版", Theme.INFO));
         if (s.enterprise) head.addView(Theme.tag(a, "企业", Theme.WARN));
-        // 「企业会话」与「企业版」是两件事：前者是**令牌**来自企业切换会话，
-        // 上游按令牌判，把账号定性改成个人版也改不了（后者可由人去改「类型」）。
-        // 不分开标注的话，这类号被拒时用户只会得出「它把我当企业版了」这一个结论。
-        if (s.enterpriseSession) head.addView(Theme.tag(a, "企业会话", Theme.BAD));
         if (s.apiKey) head.addView(Theme.tag(a, "KEY", Theme.INK3));
         if ("personal".equals(s.override)) head.addView(Theme.tag(a, "强制个人", Theme.ACCENT));
         if ("enterprise".equals(s.override)) head.addView(Theme.tag(a, "强制企业", Theme.WARN));
@@ -572,17 +568,13 @@ final class ScreenAccounts {
         // 才隐藏签到），壳侧此前漏了 global 这一维 —— 于是国际号上「签到」可点，
         // 点下去看到的是「无个人体系」类提示，容易被读成「被当成企业版」。
         boolean personal = !s.enterprise && !s.apiKey;
-        // 企业切换会话的令牌打成长端点必然被上游拒（400 code 10001），给了按钮只会误导。
-        boolean checkable = personal && !s.isGlobal() && !s.enterpriseSession;
+        boolean checkable = personal && !s.isGlobal();
         if (checkable) acts.addView(actionPill("签到", new Runnable() {
             public void run() { doCheckin(s); }
         }));
         acts.addView(actionPill("余额", new Runnable() {
             public void run() { doBalance(s); }
         }));
-        // 任务入口**保留**给企业会话号（与网页一致）：点进去后端会回一条说清「令牌来自
-        // 企业切换会话、改定性无用、要重新登录」的答复。按钮直接消失只会让人以为功能
-        // 丢了，而这里最需要的恰恰是把原因读到。
         if (personal) acts.addView(actionPill("任务", new Runnable() {
             public void run() { c.accountTasks(s.uid); }
         }));

@@ -165,3 +165,53 @@ func TestTasksAllowedAfterForcingPersonal(t *testing.T) {
 		t.Fatalf("强制个人后任务查询应放行，got %d body=%s", rec.Code, rec.Body)
 	}
 }
+
+// TestEnterpriseSwitchTokenDoesNotBlockTasks 令牌带 token_source=enterprise_switch
+// **不能**影响任务能力位。
+//
+// 这是一条踩过的坑：曾把该字段当成「企业上下文，上游会拒」的依据，于是在
+// accountTasks 里把 accept/claim/automate 全关掉。2026-11-29 对一个带该字段的
+// CN 个人号实测上游：accept → `{"ok":true}`、claim → `already_claimed`，上游完全
+// 正常受理——令牌签发渠道不等于账号类型。这条用例钉住「不许再拿它当判据」。
+//
+// 断言两件事：查询 200；能力位不得因该字段被关掉（域是 cn，所以应该全开）。
+func TestEnterpriseSwitchTokenDoesNotBlockTasks(t *testing.T) {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"token_source":"enterprise_switch"}`))
+	a := &auth.Auth{UID: "e10", AccessToken: "h." + payload + ".s", RefreshToken: "rt",
+		ExpiresAt: 9999999999, EnterpriseID: ""}
+	pl := pool.New("")
+	pl.Add(a)
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: fakeRoundTripper(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK,
+				Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body:   io.NopCloser(strings.NewReader(`{"code":0,"data":{"tasks":[]}}`))}, nil
+		})},
+		ChatBaseCN: "https://cn.example", WebBaseCN: "https://cn.example",
+		BillingBaseCN: "https://cn.example",
+	}
+	p := New(Config{Version: "test", Pool: pl, Upstream: up})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/panel/api/accounts/e10/tasks", nil)
+	req.SetPathValue("uid", "e10")
+	p.accountTasks(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应放行查询，got %d body=%s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Capabilities map[string]bool `json:"capabilities"`
+		Message      string          `json:"message"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("解析响应: %v (%s)", err, rec.Body)
+	}
+	for _, k := range []string{"accept", "claim", "automate"} {
+		if !out.Capabilities[k] {
+			t.Errorf("%s 被 token_source=enterprise_switch 关掉了（历史上因此误废正常号）", k)
+		}
+	}
+	if strings.Contains(out.Message, "企业") {
+		t.Errorf("不该给企业相关文案：%q", out.Message)
+	}
+}
