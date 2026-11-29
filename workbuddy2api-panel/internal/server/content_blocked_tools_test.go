@@ -32,9 +32,12 @@ func TestContentBlockedStripsToolDescriptionsAndRetries(t *testing.T) {
 			b, _ := io.ReadAll(r.Body)
 			mu.Lock()
 			bodies = append(bodies, string(b))
-			attempt := len(bodies)
 			mu.Unlock()
-			if attempt <= 2 {
+			// 判定条件改成「只要还带着 tools 描述就拦」，而不是「数前两次」：
+			// 抢救阶梯现在是 rescue 的三步（拆句 / 搬家 / 中性）+ 摘描述兜底，
+			// 按次数写死会在阶梯层数变化时静默失效（旧写法在 rescue 上线后
+			// 变成了「第二步就成功」，摘描述那层根本没被测到）。
+			if strings.Contains(string(b), `"description"`) {
 				return &http.Response{
 					StatusCode: 400,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -68,14 +71,15 @@ func TestContentBlockedStripsToolDescriptionsAndRetries(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
 
-	if len(bodies) < 3 {
-		t.Fatalf("应当尝试 3 次（原样 → 降级 → 摘描述），实际 %d 次；bodies=%v", len(bodies), bodies)
+	if len(bodies) < 5 {
+		t.Fatalf("应当走完 rescue 三步后再摘描述（≥5 次），实际 %d 次；bodies=%v", len(bodies), bodies)
 	}
-	if !strings.Contains(bodies[2], `"name":"dshmarketplace_search"`) {
-		t.Errorf("摘描述不能动 name：%s", bodies[2])
+	last := bodies[len(bodies)-1]
+	if !strings.Contains(last, `"name":"dshmarketplace_search"`) {
+		t.Errorf("摘描述不能动 name：%s", last)
 	}
-	if strings.Contains(bodies[2], `"description"`) {
-		t.Errorf("第三次请求应当已经没有 tools[].function.description：%s", bodies[2])
+	if strings.Contains(last, `"description"`) {
+		t.Errorf("最后一次请求应当已经没有 tools[].function.description：%s", last)
 	}
 	if !strings.Contains(bodies[2], `"parameters"`) {
 		t.Errorf("摘描述不能动 parameters（schema 要保留，否则模型无法调用）：%s", bodies[2])
@@ -83,8 +87,8 @@ func TestContentBlockedStripsToolDescriptionsAndRetries(t *testing.T) {
 	if rec.Code != 200 {
 		t.Errorf("第三次成功后应当回 200，got %d body=%s", rec.Code, rec.Body.String())
 	}
-	if degradeActiveAny(&h.degrade) {
-		t.Error("降级重试失败后必须解除锁存（Clear），否则该客户端一整天都用中性提示词")
+	if rescueHasAny(&h.rescue) {
+		t.Error("抢救失败后必须让记忆失效（forget），否则同一 system+tools 会一直按无效步骤出站")
 	}
 }
 

@@ -17,7 +17,6 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -1393,7 +1392,7 @@ func TestStatusRequiresAuth(t *testing.T) {
 
 // TestContentBlockedTriggersDegradedRetry passthrough 模式下首请求 400（11128 文案）
 // → 降级重试（Degraded）→ 200，客户端无感。验证第二次出站 body 为 Degraded。
-func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
+func TestContentBlockedTriggersRescueRetry(t *testing.T) {
 	// 记录每次出站请求体，断言第二次为 Degraded 文本。
 	var bodies [][]byte
 	up := &upstream.Client{
@@ -1430,12 +1429,14 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 	if len(bodies) != 2 {
 		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
 	}
-	// 第二次出站 body 的 messages 头部 system 内容应为 Degraded 文本。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
+	// 第一次抢救是**按句界拆 system**（rescue step 1）：原文一个字都不改，只是分成
+	// 多条 system。旧版这里断言「换成 Degraded 中性提示词、原文消失」——那是进程级
+	// 降级锁存的语义，已被步骤记忆取代：现在只有拆不动（单句）才会退到搬家 / 中性。
+	if !strings.Contains(string(bodies[1]), "原始指纹") {
+		t.Errorf("拆句抢救不该丢原文（只换通道/分段）：%s", bodies[1])
 	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("second body should not contain original system: %s", bodies[1])
+	if strings.Count(string(bodies[1]), `"role":"system"`) < 1 {
+		t.Errorf("拆句后仍应有 system 消息：%s", bodies[1])
 	}
 }
 
@@ -1459,11 +1460,10 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("first req code=%d", rec.Code)
 	}
-	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
-	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
-	// 用 degrade.Active() 直接断言粘性生效。
-	if !degradeActiveAny(&h.degrade) {
-		t.Fatal("degrade should be active after trigger")
+	// 记忆生效：这次撞墙后记住的抢救步骤应当落在表里，下次同一 system+tools 直接
+	// 按原顺序回放（旧版这里断言的是「降级锁存 Active()」，锁存已被步骤记忆取代）。
+	if !rescueHasAny(&h.rescue) {
+		t.Fatal("content rescue 成功后应记住步骤序列")
 	}
 }
 
@@ -1503,7 +1503,7 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
 		t.Errorf("content_blocked should carry gateway_hint: %s", rec.Body.String())
 	}
-	if degradeActiveAny(&h.degrade) {
+	if rescueHasAny(&h.rescue) {
 		t.Error("degrade should NOT be active in custom mode")
 	}
 }
@@ -1880,18 +1880,15 @@ func TestChatMarkupRepairStrictModeRejectsUndeclaredTool(t *testing.T) {
 	}
 }
 
-// degradeActiveAny 任意客户端处于降级期（bug 4 之后降级按 key 隔离，
-// 这里只断言"确实触发过一次"，具体 key 由 degrade_test.go 覆盖）。
-func degradeActiveAny(g *degradeGate) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := time.Now()
-	for _, u := range g.byKey {
-		if now.Before(u) {
-			return true
-		}
-	}
-	return false
+// rescueHasAny 抢救记忆表里是否有任何条目。
+//
+// 旧版这里是 degradeActiveAny（断言「进程/客户端处于降级期」）。降级锁存已被
+// rescue.go 的**步骤记忆**取代：断言的对象从「锁存标志」变成「有没有记住一套
+// 确认有效的抢救步骤」，语义上对应「上次撞墙后找到了出路」。
+func rescueHasAny(m *rescueMemory) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.entries) > 0
 }
 
 // TestChatUserIDClientGetsPerConversationCacheSlot 只发 user_id 的客户端不参与粘性

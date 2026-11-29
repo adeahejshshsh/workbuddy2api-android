@@ -243,7 +243,7 @@ type Handler struct {
 	// aliasOnce/aliasTable models.aliases 的归一化查找表，惰性构造一次（review #13）。
 	aliasOnce  sync.Once
 	aliasTable map[string]string
-	degrade    degradeGate
+	rescue     rescueMemory
 	// budget 日预算 + 突发积分闸 + 缓存率闸（budget.go）。
 	budget *dailyBudget
 	// taskMu/taskRunning /admin/tasks/{name}/run 的在跑标记（同名任务不并发，
@@ -1650,12 +1650,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 否则任一客户端复用他人的 id 即可把受害者会话钉到自己选的账号。未配 key 的部署
 	// （无租户边界）保持原值。
 	sessKey := session.ExtractKeyScoped(body, h.callerPrint(r))
-	// 降级门的隔离键（bug 4）：优先会话键；客户端不带会话头时退化成
-	// 「UA + 模型」的客户端指纹 —— 一个客户端的 system 指纹误报不该让全站降智。
-	degradeKey := sessKey
-	if degradeKey == "" {
-		degradeKey = r.UserAgent() + "|" + peek.Model
-	}
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存
@@ -1826,11 +1820,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
 	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
 	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
-	//   - passthrough + 降级期：换 Degraded 中性提示词直达，不再先撞 400。
-	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
-	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
-	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
-	degradedApplied := false
+	//   - passthrough / append：透传客户端原始 system（append 则再插一条网关 system）。
+	// 内容被拦时的抢救不再挂在「进程级降级态」上，改由 rescue.go 的**步骤记忆**驱动
+	// （见下方 rescueKeyOf / rescueBlocked）：只有真撞过墙的请求才多花调用。
 	// toolStripApplied 11128 的最后一层抢救只做一次（见 ErrContentBlocked 分支）：
 	// 摘掉 tools[].function.description 再试一个来回，避免无界重试。
 	toolStripApplied := false
@@ -1839,34 +1831,93 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 的 system 里必然带着上游拉黑的指纹，逐字出站就是确定性 400。只对本次请求
 	// 强制脱敏重试一次，不写回配置、不改全局开关。
 	sanitizeRescueApplied := false
-	// 身份首句替换必须先于模式分支（吸收 qcgzxw `a7f10ad1`）：只动客户端原始身份句，
-	// 降级期整体换成 Degraded 时不保留。custom 模式没有客户端身份句，开关不生效。
+	// 身份首句替换必须先于模式分支（吸收 qcgzxw `a7f10ad1`）：只动客户端原始身份句。
+	// 旧版还要求「不在降级期」——降级态已被内容抢救的**步骤记忆**取代（见 rescue.go），
+	// 不再有进程级降级标志，这条替换因此始终生效。
 	if h.cfg.PromptIdentityOverrideEnabled &&
-		(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") &&
-		!h.degrade.Active(degradeKey) {
+		(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
 		body = prompt.OverrideHarnessIdentity(body, h.cfg.PromptIdentityOverrideText)
 	}
+	// 内容抢救的成功步骤记忆（rescue.go）：
+	//   - key 要整段解码 body，只在真用得上时才算（表空 = 绝大多数请求，免掉这次
+	//     全量解析；1.6 MB body 在慢 CPU 上实测 37 ms/次）；
+	//   - key 必须落在**改写前**的原文上：custom/append 与抢救步骤都会替换 body，
+	//     晚算哈希与查表值对不上。
+	rescueRealm, _ := ResolveModel(peek.Model)
+	if rescueRealm == "" {
+		rescueRealm = "cn" // 无前缀按国内版，与面板 realm 口径一致
+	}
+	rescueModel := curModel
+	var origBody []byte // 「EnsureSystemFirst 之后、抢救之前」的形态，见下方赋值处的说明
+	rescueKeyValue := ""
+	rescueKeyOf := func() string {
+		if rescueKeyValue == "" {
+			rescueKeyValue = rescueKey(origBody, rescueRealm, rescueModel, h.cfg.PromptMode, h.cfg.PromptText)
+		}
+		return rescueKeyValue
+	}
+	var rescueSteps []int
+	rescueStage, rescueAttempts := 0, 0
+	rescueRemembered, rescueInvalidated := false, false
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active(degradeKey) {
+	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
 		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active(degradeKey) {
-		// 抢救次序（上游 e4dd458 真机实测 A–G）：
-		//   1. **先按句界拆**成多条 system（F/F2 均 200）—— 文本一个字不改、承载通道
-		//      仍是 system，模型的指令优先级不变，是代价最小的抢救；
-		//   2. 拆不动（单句 system）再**搬家**（system → 首条 user，C 也 200），
-		//      只换通道、客户端人设不丢；
-		//   3. 都不可行才替换成中性提示词（丢原文，最后手段）。
-		// 注意不能把短的人格句拆成两条（实测 G：ARRR 0/3，短句拆开会废掉指令）——
-		// 由 SplitSystemMessages 自己按「能否切出 ≥2 段」判定。
-		if split, ok := prompt.SplitSystemMessages(body); ok {
-			body = split
-		} else if moved, ok := prompt.MoveSystemToUser(body, prompt.Degraded); ok {
-			body = moved
-		} else {
-			body = prompt.Rewrite(body, prompt.Degraded)
+	}
+	// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400
+	// 11-128「first message is not system prompt」，首条 developer 报 unapproved
+	// channel）——2026-10-20 真机实测三条对照。custom/append 天然以 system 开头，
+	// passthrough 透传客户端消息时可能首条就是 user，故统一兜一次。
+	body = prompt.EnsureSystemFirst(body, h.cfg.PromptText)
+	// origBody 取「渠道兜底之后、抢救之前」的形态：passthrough 客户端不带 system 时
+	// 原文里一条 system 都没有，rescueKey 会返回空串、整条抢救链静默失效
+	// （2026-11-29 复现：首条 user + tools 描述命中指纹，只有摘描述那层兜住了）。
+	origBody = body
+	// 回放「上次在这里确认有效的步骤序列」：按原顺序精确重放（先拆后搬与先搬后拆
+	// 结果不同，顺序是记忆的一部分）。命中后仍被拦 → 记忆失效并回试原文。
+	if !h.rescue.empty() {
+		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
+			if transformed, ok := applyRescueStep(body, step); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, step)
+				rescueStage = step
+			}
 		}
-		degradedApplied = true
+	}
+	if len(rescueSteps) > 0 {
+		rescueAttempts = 1
+		rescueRemembered = true
+		log.Printf("content rescue: replaying confirmed stage=%d", rescueStage)
+	}
+	// 只在「同一模型、本次真的做过抢救、且没被判定失效」时学习：换号/降级后模型
+	// 变了，那条序列未必成立。
+	learnRescue := func() {
+		if !rescueInvalidated && curModel == rescueModel && len(rescueSteps) > 0 {
+			h.rescue.remember(rescueKeyOf(), rescueSteps, time.Now())
+		}
+	}
+	// rescueBlocked 内容拦截后推进一层抢救。
+	// 抢救有**自己的 3 次预算**，不占 MaxRotate —— 否则 system 可拆句的客户端在
+	// MaxRotate 缺省值下第三层发不出去，末端落 503 而不是 400 content_blocked。
+	rescueBlocked := func() bool {
+		if rescueRemembered {
+			h.rescue.forget(rescueKeyOf())
+			rescueInvalidated = true
+		}
+		if rescueKeyOf() == "" || rescueAttempts >= 3 {
+			return false
+		}
+		for rescueStage < 3 {
+			rescueStage++
+			if transformed, ok := applyRescueStep(body, rescueStage); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, rescueStage)
+				rescueAttempts++
+				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
+				return true
+			}
+		}
+		return false
 	}
 
 	// outbound model 名重写为 bareModel（D6）：realm 前缀是网关侧路由协议，
@@ -2241,24 +2292,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
-			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
-			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
-			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
+			// 内容拦截误报（passthrough/append）：推进一层抢救并同请求重试。
+			// 抢救阶梯与次序见 rescue.go 的 applyRescueStep（1 拆句仍在 system / 2 搬家
+			// 进首条 user / 3 中性提示词整体替换），**成功的那几步会被记住**，下次同一
+			// system+tools 直接按原顺序回放，不再每轮重新撞一次 11‑-128。
+			// 三轮都拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger(degradeKey)
-				body = prompt.Rewrite(body, prompt.Degraded)
-				degradedApplied = true
+			//
+			// 抢救有**自己的 3 次预算**，不占 MaxRotate（否则 MaxRotate=1 的部署第三层
+			// 永远发不出去，末端落 503 而不是 400 content_blocked）。
+			if kind == upstream.ErrContentBlocked && rescueBlocked() {
 				delete(tried, acct.UID) // 单账号池也能拿到重试机会
 				// 内容拦截是请求级错误（同一 body 换任何号都会撞），只释放租约、不解绑：
-				// 降级重试仍留在原号上，前缀缓存不白丢（粘性绑定保留，见 failKeepBinding）。
+				// 抢救重试仍留在原号上，前缀缓存不白丢（粘性绑定保留，见 failKeepBinding）。
 				failKeepBinding(acct.UID)
-				log.Printf("content-blocked (likely fingerprint false positive) -> degraded prompt retry")
-				// 降级重试**不占轮转名额**（bug #5）：这条分支从不给 lastErr 赋值，
-				// 若它吃掉一次 i，MaxRotate==1 时循环直接结束 → 末端落默认
-				// 503 no_healthy_account，把"请求内容被拦（应 400 content_blocked）"
-				// 报成"服务端没号"，客户端会无限重试。
 				i--
 				continue
 			}
@@ -2274,7 +2321,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if nb, ok := upstream.StripToolDescriptions(body); ok {
 					body = nb
 					toolStripApplied = true
-					h.degrade.Clear(degradeKey)
+					h.rescue.forget(rescueKeyOf())
+					rescueInvalidated = true
 					delete(tried, acct.UID)
 					failKeepBinding(acct.UID)
 					log.Printf("content-blocked: 降级未生效，摘除 tools 描述后重试一次")
@@ -2728,6 +2776,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
 				st.outcome = reqlog.OutcomeSuccess
+				// 内容抢救成功：把这次确认有效的步骤序列记下来（只在本次真的做过抢救、
+				// 且模型没被降级换掉时才记）。下次同一 system+tools 直接按原顺序回放，
+				// 不再每轮重新撞一次 11‑-128。
+				if !stats.SawErrorFrame() {
+					learnRescue()
+				}
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
@@ -2839,6 +2893,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
+		if err != nil {
+			// 被拒/解析失败的聚合体，不能当成「缓存的抢救形态有效」的证据。
+			h.rescue.forget(rescueKeyOf())
+			rescueInvalidated = true
+		}
 		// 空截断救援（starved.go）：额度被思考吃光、正文零字节、finish_reason=length。
 		// 非流式这一侧没有续写通道，救援在这里做 —— 同预算关思考重发一次、重新聚合。
 		// 只在客户端**显式给了**输出限额时做（没给限额的空回复另有成因，不替它决定）。
@@ -3025,6 +3084,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if aliasEcho != "" {
 			resp["model"] = aliasEcho
 		}
+		learnRescue()
 		// 先 marshal 再写（bug #18）：writeJSON 内部失败会回 500，但表格流水行/
 		// reqlog 此前仍记 200 + success —— 排查时看不到这次失败。
 		if raw, merr := json.Marshal(resp); merr == nil {

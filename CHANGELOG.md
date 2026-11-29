@@ -1,5 +1,39 @@
 # 变更记录
 
+## 未发布
+
+### 同步上游：内容抢救改为「成功步骤记忆」（3 条提交）
+
+上游把进程级的内容降级锁存换成**按请求形态记忆救援步骤**：只在成功后学习、按原顺序
+精确重放、命中后仍被拦即失效并回试原文、30 分钟 TTL、1024 条 LRU；内容抢救另给 3 次
+预算，不再占 `MaxRotate`。
+
+- `internal/server/rescue.go` 取代 `degrade.go`（后者删除）：`rescueKey` 按
+  realm + 模型 + 提示词模式 + system/developer 段 + tools schema 哈希，**表空时不计算
+  key** —— 此前每次请求都要整段解码 body 求哈希，1.6 MB body 在慢 CPU 上实测 37 ms。
+- 新增 `internal/jsonscan`：从原始字节里只解被问到的几个字段，给
+  `prompt.EnsureSystemFirst` 做快路径 —— 首条已是 system 时一次整树解析都不做
+  （线上值 30~60 ms/请求）。
+- `prompt.EnsureSystemFirst`：上游渠道校验硬要求 `messages[0]` 是 system
+  （首条 user 直接 400 `11‑-128 first message is not system prompt`，首条 developer
+  报 unapproved channel）。custom/append 天然以 system 开头，只有 passthrough 会漏。
+  本仓此前**没有**这层兜底，等于「客户端不带 system 时每个请求必然 400 并把账号计成
+  渠道拦截」。
+- 修 issue #270 两条：一个客户端触发后全体客户端被改写直到次日零点；system 可拆句时
+  默认 `MaxRotate` 下第三层发不出去（末端 503 而非 400 content_blocked）。
+
+**已知代价**（随上游一并接受，写在这里免得下次又被当成 bug）：记忆粒度是
+「system + tools」而不是会话 —— 同一份 system 的其它会话也会被改成抢救形态；stage 3
+学成后 30 分钟内该 system 会被整体换成中性提示词。
+
+**与上游的差异（本仓保留）**
+
+- 保留「出站脱敏被关时本次强制脱敏重试」与「摘 tools 描述兜底」两层（上游没有），
+  因此抢救总层数比上游多一层；相关测试的层数断言已改成「走完链路」而不是固定次数。
+- 修正一处上游同样存在的隐患：`origBody` 取「`EnsureSystemFirst` 之后」而不是原始入站
+  字节。passthrough 客户端不带 system 时原文里一条 system 都没有，`rescueKey` 会返回
+  空串、**整条抢救链静默失效**（实测：首条 user + 工具描述命中指纹，只有摘描述那层兜住）。
+
 ## v1.35.25（2026-11-29）
 
 > 修复 v1.35.24 的误判：把令牌的签发渠道（`token_source=enterprise_switch`）当成
