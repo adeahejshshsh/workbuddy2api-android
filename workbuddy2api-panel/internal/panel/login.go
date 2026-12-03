@@ -258,7 +258,7 @@ func loginDeviceNonce() string {
 
 // loginDeviceToken 设备风控 token（X-Device-Token），用于 auth/state 的出站头。
 //
-// 真机（CN 5.9.3 / GL 5.9.4）该头恒为 `v3:<base64…>` 形态，由客户端 qimei 组件
+// 真机（CN / GL 同形）该头恒为 `v3:<base64…>` 形态，由客户端 qimei 组件
 // 本地生成后加密上报，**不是**能从 machineId 推导出来的东西。网关拿不到就返回空串，
 // 调用方据此不发该头——伪造一个假 token 比缺这个头更容易被判定为非客户端。
 //

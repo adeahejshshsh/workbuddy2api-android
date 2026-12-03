@@ -11,6 +11,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
@@ -56,6 +57,32 @@ func (v VerifyVerdict) String() string {
 // refresh 判死就该计死，不适用本函数。
 func SessionDeadButUsable(a *auth.Auth) bool {
 	return a != nil && !a.NeedsRefresh(0)
+}
+
+// RefreshDeadKind 把 refresh 失败的原文归成短标签，供日志区分死法。
+//
+// 上游对两种完全不同的情况用同一个 12153 信封：真被吊销（`invalid_grant:
+// refresh token revoked`）和网关层直接回 HTML 页。运维决策正好相反——前者是
+// 平台批量清 session（重登即可，见 #296），后者可能只是边缘拦截，RT 还活着。
+// 只有原文能分开，而这个原文只出现在 refresh 的 *Error.Msg 里。
+func RefreshDeadKind(e *Error) string {
+	if e == nil {
+		return "unknown"
+	}
+	m := strings.ToLower(e.Msg)
+	switch {
+	case strings.Contains(m, "revoked"):
+		return "revoked"
+	case strings.Contains(m, "expired"):
+		return "expired"
+	case strings.Contains(m, "invalid_grant"):
+		return "invalid_grant"
+	case strings.Contains(m, "12153"):
+		return "12153"
+	case strings.Contains(m, "<html"):
+		return "gateway401"
+	}
+	return "unknown"
 }
 
 // VerifySessionByRefresh 用 refresh 求证会话是否仍有效（网关 401 的唯一可靠判据）。

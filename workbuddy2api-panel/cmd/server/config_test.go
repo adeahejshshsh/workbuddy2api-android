@@ -1185,15 +1185,16 @@ func TestPoolRoutingPolicyConfig(t *testing.T) {
 	}
 }
 
-// features.sanitize_brand_scope：缺省 all（旧行为），identity 放行，未知取值 fail-fast
-// ——静默回退会把用户明确写的 identity 悄悄变成 all（前者不改用户数据，后者会改）。
+// features.sanitize_brand_scope：缺省 identity（只改身份消息，issue #318），all 放行，
+// 未知取值 fail-fast —— 静默回退会把用户明确写的 all 悄悄变成 identity（撞指纹时
+// 抢救不动），也会把 identity 变成 all（篡改用户原文）。
 func TestSanitizeBrandScopeConfig(t *testing.T) {
 	c := Default()
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if c.Features.SanitizeBrandScope != "all" {
-		t.Fatalf("缺省应为 all，got %q", c.Features.SanitizeBrandScope)
+	if c.Features.SanitizeBrandScope != "identity" {
+		t.Fatalf("缺省应为 identity，got %q", c.Features.SanitizeBrandScope)
 	}
 
 	dir := t.TempDir()

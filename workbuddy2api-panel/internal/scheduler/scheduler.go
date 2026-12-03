@@ -1113,8 +1113,8 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, selective bool) {
 			// 面板的错误汇总按 WARN 聚合，打 WARN 会让「保活失败」一直挂在页面上。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && upstream.SessionDeadButUsable(a) {
 				s.cfg.Pool.MarkRenewDead(st.UID)
-				log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 仍有效，本轮跳过（对话仍可用）",
-					logfmt.Label(st.UID, st.Nickname))
+				log.Printf("INFO: keepalive %s: refresh token 已失效（%s）但 access token 仍有效，本轮跳过（对话仍可用）",
+					logfmt.Label(st.UID, st.Nickname), upstream.RefreshDeadKind(ue))
 				continue
 			}
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
