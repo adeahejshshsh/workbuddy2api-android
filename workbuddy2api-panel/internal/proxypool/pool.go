@@ -871,7 +871,23 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 		}
 	}
 	if count == 0 {
-		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "no healthy proxy available"}
+		// 说清是哪种「没有可用」：全禁用 / 全部被判不健康 / 还没探过。此前只有一句
+		// no healthy proxy available，运维只能去猜线路是不是坏了（issue #317）。
+		var disabled, unhealthy, unknown int
+		for _, n := range m.data.Nodes {
+			switch {
+			case !n.Enabled:
+				disabled++
+			case m.health[n.ID].status == "healthy":
+			case m.health[n.ID].status == "unhealthy":
+				unhealthy++
+			default:
+				unknown++
+			}
+		}
+		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: fmt.Sprintf(
+			"no healthy proxy available (%d node(s): %d unhealthy, %d disabled, %d not probed yet)",
+			len(m.data.Nodes), unhealthy, disabled, unknown)}
 	}
 	return selected, true, nil
 }

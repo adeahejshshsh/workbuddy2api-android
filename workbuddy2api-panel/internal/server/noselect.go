@@ -54,6 +54,14 @@ func (h *Handler) logNoSelectable(realm, model string, status int, code string, 
 	tail := fmt.Sprintf("本请求回 %d %s", status, code)
 	if why.RulesBlocked > 0 && why.RulesBlocked == why.Total-why.Disabled-why.Paused-why.Tried {
 		tail += "（可选账号全被 model_rules 拒绝，不是池子故障）"
+	} else if onlyInFlightFull(why) {
+		// 号没坏、只是都在跑别的请求。此前这条日志的 healthy=0 与 in_flight_full=N
+		// 并排出现，读者会以为账号出事（issue #316）。
+		tail += "（全池在途占满，账号本身没有故障）"
+	} else if onlyInFlightFull(why) {
+		// 号没坏、只是都在跑别的请求。此前这条日志的 healthy=0 与 in_flight_full=N
+		// 并排出现，读者会以为账号出事（issue #316）。
+		tail += "（全池在途占满，账号本身没有故障）"
 	} else if why.Healthy > 0 {
 		tail += "；healthy>0 说明是全被在途/积分保底/保留积分/冷却挡住"
 	}
