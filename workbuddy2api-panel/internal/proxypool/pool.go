@@ -71,7 +71,11 @@ type Settings struct {
 }
 
 func DefaultSettings() Settings {
-	return Settings{URL: "https://www.workbuddy.cn/", IntervalSeconds: 60, TimeoutSeconds: 10,
+	// 探测超时 30s（原 10s）：探测预算必须大于资源最坏情况，否则测出来的是「我们没
+	// 耐心」而不是「节点坏了」。10s 对跨境 TLS 握手 + TTFB 太紧，慢节点会因探测超时
+	// 连续 3 次被误判 unhealthy 出轮转。真黑洞节点判死从 3×10s 变 3×30s，结论不变。
+	// 已有配置里显式写了 timeout_seconds 的不受影响。
+	return Settings{URL: "https://www.workbuddy.cn/", IntervalSeconds: 60, TimeoutSeconds: 30,
 		FailureThreshold: 3, SuccessThreshold: 2}
 }
 

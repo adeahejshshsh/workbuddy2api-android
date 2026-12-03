@@ -2,6 +2,24 @@
 
 ## 未发布
 
+### 同步上游：BOM 配置可读 + 代理探测超时 30s（`ede60451`）
+
+- **UTF-8 BOM 剥离**：Windows 记事本「UTF-8 带 BOM」保存的 `config.json` 会让
+  `json.Unmarshal` 直接报 `invalid character '\ufeff'` —— 启动直接 `Fatalf`、面板保存
+  拒绝。在四处读取边界剥掉（`safefile.Read` / `WriteKeep` / `ParseConfigInto` /
+  `saveConfig`），各保持原有语义。
+- **代理探测超时默认 10s → 30s**：探测预算必须大于资源最坏情况，否则测出来的是
+  「我们没耐心」而不是「节点坏了」。10s 对跨境 TLS 握手 + TTFB 太紧，慢节点会因探测
+  超时连续 3 次被误判 unhealthy 出轮转。真黑洞节点判死从 3×10s 变 3×30s，结论不变；
+  已有配置里显式写了 `timeout_seconds` 的不受影响。
+
+**与上游的差异**：本仓 `Load` 的文件分支是「`os.ReadFile` → `ApplyJSON`」（不过
+`safefile.Read`），所以 BOM 也要在这里剥 —— 上游那条路径本仓没有，漏了这一步等于
+hub#62 的死法原样保留（跑上游自带的 `TestBOMConfigLoadsAndSaves` 才暴露）。
+另：上游新增的测试用 `httptest` 的 `127.0.0.1`，本仓默认禁止探测回环（SSRF 防护），
+该用例需显式 `AllowInternal: true`。
+
+
 ### 同步上游：内容抢救改为「成功步骤记忆」（3 条提交）
 
 上游把进程级的内容降级锁存换成**按请求形态记忆救援步骤**：只在成功后学习、按原顺序

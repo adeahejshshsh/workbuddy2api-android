@@ -102,9 +102,16 @@ func WriteKeep(path string, b []byte, perm fs.FileMode) error {
 	return replace(path, b, perm)
 }
 
+// stripBOM 去掉 UTF-8 BOM 前缀。Windows 记事本「UTF-8 带 BOM」保存的 JSON 会让
+// json.Valid / json.Unmarshal 直接报 invalid character '\ufeff'——hub #62 的同款
+// 触发面之一。在读取边界剥掉，比在每个调用方各自处理便宜。
+func stripBOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+}
+
 // Read 读 path；内容通不过 valid（nil 表示 json.Valid）时回退到 <path>.bak。
 // path 不存在返回 fs.ErrNotExist（调用方据此区分「没配置」与「配置坏了」），
-// 此时不看 .bak。
+// 此时不看 .bak。UTF-8 BOM 在校验前剥掉（见 stripBOM）。
 func Read(path string, valid func([]byte) bool) ([]byte, error) {
 	if valid == nil {
 		valid = json.Valid
@@ -113,6 +120,7 @@ func Read(path string, valid func([]byte) bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	b = stripBOM(b)
 	if valid(b) {
 		return b, nil
 	}
@@ -125,6 +133,8 @@ func Read(path string, valid func([]byte) bool) ([]byte, error) {
 }
 
 // keep 把 path 现有的有效内容留成 .bak（与 .bak 相同则跳过）。
+// BOM 正文剥掉后入库：.bak 是「上一份好副本」，留一份带 BOM 的会让下次回退
+// 读到 \ufeff 前缀（下游若不再剥就真坏了）。
 func keep(path string, perm fs.FileMode) error {
 	prev, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -133,6 +143,7 @@ func keep(path string, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
+	prev = stripBOM(prev)
 	if !json.Valid(prev) {
 		bad := path + ".bad-" + time.Now().Format("20060102-150405")
 		if err := replace(bad, prev, perm); err != nil {

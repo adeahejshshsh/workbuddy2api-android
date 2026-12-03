@@ -800,6 +800,9 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read config: %w", err)
 		}
+		// Windows 记事本「UTF-8 带 BOM」保存的配置在这里必须先剥：下面直接
+		// ApplyJSON，json.Unmarshal 见到 \ufeff 就报 invalid character、启动 Fatalf。
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		// 只做 JSON 覆盖，**不校验**（bug P0-1）：ParseConfigInto 内部会 normalize，
 		// 而 normalize 里的 checkListenKey 要看 api_key —— 此时 applyEnv 还没跑，
 		// "文件里只写 listen、密钥走 WB2A_API_KEY" 这种最常见的容器部署会直接
@@ -911,7 +914,11 @@ func coerceNumericStrings(raw []byte) ([]byte, []string, bool) {
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
 // 面板保存配置走这条路径：与 Load 完全同一套解析/校验逻辑，避免两处漂移。
+// UTF-8 BOM 在这里剥（saveConfig 用 os.ReadFile 直读，不过 safefile.Read）。
 func ParseConfigInto(raw []byte, c *Config) (*Config, error) {
+	// Windows 记事本「UTF-8 带 BOM」保存的配置会让 json 解析直接报
+	// invalid character '\ufeff'（启动 Fatalf、面板保存拒绝）。在读取边界剥掉。
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if err := ApplyJSON(raw, c); err != nil {
 		return nil, err
 	}
