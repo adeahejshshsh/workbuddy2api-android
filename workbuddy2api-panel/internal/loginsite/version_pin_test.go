@@ -1,0 +1,67 @@
+package loginsite
+
+import "testing"
+
+// TestVersionConstantsPinShippedDistro 用**字面量**钉住当前分发包的版本段，
+// 不引用常量自身（TestEndpointHeaders 的 wantUA 是从常量拼的，常量写错它也跟着错，
+// 抓不出漂移）。
+//
+// 依据 2026-12-02 本机国际版 5.11.7 分发包与真机抓包：
+//   - resources/install-manifest.json  appVersion = 5.11.7
+//   - resources/app.asar.unpacked/cli/product.json genieVersion = 5.11.7
+//   - 真机 /v2/plugin/auth/token/refresh RPC UA =
+//     `workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`
+//   - 真机 /v2/report / JSON 里 ideVersion=5.11.7、extVersion=5.11.7
+//
+// 国内侧同期仍是 5.11.3 / CLI 2.176.0（分发包未变）。
+func TestVersionConstantsPinShippedDistro(t *testing.T) {
+	cases := []struct{ name, got, want string }{
+		{"ClientVersionWorkBuddyCN", ClientVersionWorkBuddyCN, "5.11.3"},
+		{"ClientVersionWorkBuddyGL", ClientVersionWorkBuddyGL, "5.11.7"},
+		{"ClientVersionBuiltinCLICN", ClientVersionBuiltinCLICN, "2.176.0"},
+		{"ClientVersionBuiltinCLIGL", ClientVersionBuiltinCLIGL, "2.176.0"},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s = %q want %q（按当前分发包重新取证后再改）", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestSiteUserAgentLiteral 三条端点 UA 的最终串，同样用字面量钉住。
+func TestSiteUserAgentLiteral(t *testing.T) {
+	const (
+		cnUA = "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"
+		glUA = "workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"
+	)
+	for _, c := range []struct {
+		site Site
+		want string
+	}{
+		{For(SiteCN), cnUA},
+		{For(SiteIntl), glUA},
+		{For(SiteWorkBuddy), glUA},
+	} {
+		if got := c.site.userAgent(); got != c.want {
+			t.Errorf("%s UA=%q want %q", c.site.ID, got, c.want)
+		}
+	}
+}
+
+// TestAuthURLVersionLiteral 授权链接的 version 参数取包版本（真机同源）。
+func TestAuthURLVersionLiteral(t *testing.T) {
+	const base = "https://example.com/login?platform=CLI&state=abc"
+	for _, c := range []struct {
+		site Site
+		want string
+	}{
+		{For(SiteCN), "5.11.3"},
+		{For(SiteIntl), "5.11.7"},
+		{For(SiteWorkBuddy), "5.11.7"},
+	} {
+		got := DecorateAuthURL(base, c.site, "", "")
+		if !containsParam(t, got, "version", c.want) {
+			t.Errorf("%s 授权链接 version 不是 %q: %s", c.site.ID, c.want, got)
+		}
+	}
+}

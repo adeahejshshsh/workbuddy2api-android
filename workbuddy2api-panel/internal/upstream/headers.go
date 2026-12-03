@@ -5,6 +5,7 @@ package upstream
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 	"net/http"
 	"strings"
 
@@ -93,17 +94,20 @@ func (c *Client) cliVersion() string {
 }
 
 // defaultClientVersionGlobal / defaultCliVersionGlobal 国际版（global realm）版本段。
-// CN 与 intl 是两条独立发版线（CN 5.11.3 / intl 5.9.4，内嵌 CLI 也不同档），故按账号
-// realm 分档 —— 单值会让一侧的 UA 与真实安装包不符。
+// CN 与 intl 是两条独立发版线，故按账号 realm 分档 —— 单值会让一侧的 UA 与真实安装包
+// 不符。版本号取 loginsite 的同一份常量，避免「登录站点用新版本、UA 还报旧版本」。
+//
+// 2026-12-02 按本机 5.11.7 国际分发包重采：
+//   - install-manifest appVersion = 5.11.7，cli/product.json genieVersion = 5.11.7
+//   - 内置 CLI 与国内同为 2.176.0（`workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`
+//     在真机 /v2/report 与 /v2/plugin/auth/token/refresh 上实测一致）
+//
+// 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包（Homebrew workbuddy-ai cask 当时停在
+// 5.9.4.42593613），已过期。注意别再拿「CN 2.176.0 + GL 5.9.4」混搭 —— 那会拼出官方
+// 从来不存在过的组合。
 const (
-	defaultClientVersionGlobal = "5.9.4"
-	// 国际分发包 5.9.4.42593613 自带的 @genie/agent-cli 是 **2.165.0**（上游 2fa6876
-	// 的依据：Homebrew workbuddy-ai cask 仍停在 5.9.4.42593613 + 真机 /v3/config UA
-	// 实测 `WorkBuddy/5.9.4 CLI/2.165.0`）。本仓此前是更早抓包的 2.161.0，已对齐。
-	//
-	// 注意别拿 CN 档的 2.176.0 顶上：那会拼出官方不存在的「5.9.4 + CLI/2.176.0」组合，
-	// 比版本旧更显眼。
-	defaultCliVersionGlobal = "2.165.0"
+	defaultClientVersionGlobal = loginsite.ClientVersionWorkBuddyGL
+	defaultCliVersionGlobal    = loginsite.ClientVersionBuiltinCLIGL
 )
 
 // X-Agent-Type 的原始取值。真机 resolveModelCallAgentType 的主/次分支：

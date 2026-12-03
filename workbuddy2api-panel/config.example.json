@@ -82,7 +82,7 @@
 
   "features": {
     "sanitize_blacklist_fingerprints": true,
-    "sanitize_brand_scope": "all",
+    "sanitize_brand_scope": "identity",
     "login_bind_proxy": true,
     "proxy_exit_lookup": false,
     "embeddings_enabled": false,

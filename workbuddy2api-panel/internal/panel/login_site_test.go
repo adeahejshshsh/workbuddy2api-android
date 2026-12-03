@@ -40,7 +40,7 @@ func withTestSite(t *testing.T, base string, id string) {
 }
 
 // TestLoginStartRecordsSiteAndDecoratesURL 覆盖 login/start：返回的授权链接补
-// version（真机 GL 链接带 version=5.9.4、不带 loginSessionId），且会话记录 site
+// version（真机 GL 链接带 version=<GL 包版本>、不带 loginSessionId），且会话记录 site
 // （poll 据此选端点，防止 codebuddy.ai 与 workbuddy.ai 混用）。
 func TestLoginStartRecordsSiteAndDecoratesURL(t *testing.T) {
 	var gotPlatform string

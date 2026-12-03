@@ -75,7 +75,8 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 			// 标记「不可续期」（上游 #296）：面板据此与「冷却/限流」分开显示，
 			// 并给出 access token 的剩余寿命倒计时 —— 这类号只能在到期前重新登录。
 			s.cfg.Pool.MarkRenewDead(uid)
-			log.Printf("balance %s: refresh token 已失效但 access token 仍有效，不计 session dead（%s 内不再求证）", label, authHealBackoff)
+			log.Printf("balance %s: refresh token 已失效（%s）但 access token 仍有效，不计 session dead（%s 内不再求证）",
+				label, upstream.RefreshDeadKind(re), authHealBackoff)
 			return
 		}
 		if s.cfg.Pool.NoteSessionDead(uid) {

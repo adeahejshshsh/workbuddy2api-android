@@ -1798,12 +1798,13 @@ body.veil-open { overflow: hidden; }
               <input type="checkbox" name="sanitize_blacklist_fingerprints"></div>
             <label class="fld"><span class="lb">身份类规则作用域</span>
               <select name="sanitize_brand_scope">
-                <option value="all">all — 所有消息角色（缺省）</option>
-                <option value="identity">identity — 仅 system/developer</option>
+                <option value="identity">identity — 仅 system/developer（缺省）</option>
+                <option value="all">all — 所有消息角色（会改写 user / assistant / tool 原文）</option>
               </select>
               <span class="hint">品牌词 / 身份句式是否也改写 user 与 assistant 的内容。
-                identity 下用户自己写的内容逐字保留（实测 user 里的品牌词不触发上游拦截），
-                工具描述与 system 仍照常改写。改动即时生效。</span></label>
+                identity（缺省）下用户自己写的内容逐字保留（实测 user 里的品牌词不触发上游拦截），
+                工具描述与 system 仍照常改写；all 会改写历史里的同名文本，等于篡改用户原文
+                （复述原文、代码里的标识符都会变），只在确实撞 11‑-128 时才用。改动即时生效。</span></label>
             <div class="switch"><span class="lb">运行日志按天落盘（可导出 ZIP）</span>
               <input type="checkbox" name="panel_log_enabled"></div>
             <div class="row">

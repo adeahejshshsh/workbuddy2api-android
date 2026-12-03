@@ -2,6 +2,32 @@
 
 ## 未发布
 
+### 同步上游：国际版版本段 5.11.7 + refresh 死法标签 + 品牌词作用域默认反转
+
+- **国际版出站版本段 5.9.4 / 2.165.0 → 5.11.7 / 2.176.0**（`e39e9f56`）：按本机
+  5.11.7 国际分发包重采（install-manifest `appVersion=5.11.7`、`cli/product.json`
+  `genieVersion=5.11.7`，内置 CLI 与国内同为 2.176.0）。`upstream/headers.go` 的两个
+  global 版本常量改为引用 `loginsite` 的同一份常量，避免「登录站点用新版本、UA 还报
+  旧版本」。
+- **refresh 失败日志带上死法标签**（`369526f1` / #296）：`RefreshDeadKind()` 把
+  refresh 失败原文归成 `revoked / expired / invalid_grant / 12153 / gateway401 / unknown`，
+  三处「RT 失效但 AT 仍有效」的日志都带上。上游对「真被吊销」与「网关层回 HTML 页」
+  用同一个 12153 信封，运维处置正好相反，只有原文能分开。
+- **品牌词规则默认只作用身份消息**（`d2d131f0` / #318）：`features.sanitize_brand_scope`
+  缺省从 `all` 反转为 `identity`。这条规则原本是为 system 里的身份句写的，套到
+  user / assistant / tool 上会**静默改写用户原文**（让模型「原样复述」回来的是改过的串、
+  代码与文件名里的标识符被换掉，属于最难排查的一类）。要回到旧行为显式配 `"all"`。
+
+**与上游的差异**
+
+- 上游的 `sanitize_issue318_test.go` 依赖它们自己的 `sanitizeIdentityFeatures` /
+  `prepareBodyOpt` / `brandScopeGlobal` 三个符号，本仓管线不同（`prepareBodyOptFull`
+  的 `brandAll` 参数）→ 未搬该测试，同一行为由本仓 `sanitize_brand_scope_test.go`
+  的 `TestPrepareBodyBrandScope` 覆盖。
+- `loginsite/headers_test.go` 里写死的 `workbuddy-ai/5.9.4` 改成断言「以当前 GL 版本
+  常量开头」，否则每次换版本都要改测试。
+
+
 ### 同步上游：BOM 配置可读 + 代理探测超时 30s（`ede60451`）
 
 - **UTF-8 BOM 剥离**：Windows 记事本「UTF-8 带 BOM」保存的 `config.json` 会让

@@ -71,8 +71,10 @@ func TestHeadersForState(t *testing.T) {
 	// GL 站
 	if gl := ForRealm(RealmGlobal).HeadersForState(""); gl["X-Domain"] != "www.workbuddy.ai" {
 		t.Errorf("GL X-Domain=%q want www.workbuddy.ai", gl["X-Domain"])
-	} else if !strings.HasPrefix(gl["User-Agent"], "workbuddy-ai/5.9.4") {
-		t.Errorf("GL UA=%q 应以 workbuddy-ai/5.9.4 开头", gl["User-Agent"])
+	} else if !strings.HasPrefix(gl["User-Agent"], "workbuddy-ai/"+ClientVersionWorkBuddyGL) {
+		// 不写死版本号：版本段随分发包走（2026-12-02 从 5.9.4 → 5.11.7），
+		// 断言「UA 用的是当前 GL 版本常量」而不是某个具体数字。
+		t.Errorf("GL UA=%q 应以 workbuddy-ai/%s 开头", gl["User-Agent"], ClientVersionWorkBuddyGL)
 	}
 }
 

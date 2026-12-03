@@ -1109,9 +1109,13 @@ type Client struct {
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
-	// SanitizeBrandIdentityOnly features.sanitize_brand_scope=identity：身份类规则（品牌词 /
-	// 身份句式）只作用于 system/developer 消息。零值 false = "all"（所有角色，旧行为），
-	// 所以老代码/不设该开关的部署行为逐字节不变。
+	// SanitizeBrandIdentityOnly features.sanitize_brand_scope：身份类规则（品牌词 / 身份
+	// 句式）是否**只**作用于 system/developer 消息。
+	//
+	// 默认 **true**（=identity）。反转自上游 #318：这条规则原本是为 system 里的身份句写
+	// 的，套到 user / assistant / tool 上会静默改写用户原文 —— 用户贴一段含品牌词的
+	// 代码或报错，回来发现正文被换了字，属于最难排查的一类问题。
+	// 显式配 `sanitize_brand_scope="all"` 才回到「所有角色都改」。
 	SanitizeBrandIdentityOnly atomic.Bool
 	// effortPolicy 网关思考档位策略（config thinking 节，热更新用 atomic.Pointer）。
 	effortPolicy atomic.Pointer[EffortPolicy]

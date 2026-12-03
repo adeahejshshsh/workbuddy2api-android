@@ -320,7 +320,7 @@ func main() {
 		log.Printf("出站指纹脱敏: 开启（brand_scope=%s）", cfg.Features.SanitizeBrandScope)
 	}
 	// 身份类规则作用域（features.sanitize_brand_scope，缺省 all = 旧行为）。
-	up.SanitizeBrandIdentityOnly.Store(cfg.Features.SanitizeBrandScope == "identity")
+	up.SanitizeBrandIdentityOnly.Store(cfg.Features.SanitizeBrandScope != "all")
 	// 出站 UA 与归属头（issue #42 + 上游同步）：
 	// UserAgent 非空则完全覆盖；ClientVersion/CliVersion 缺省对齐官方形态；
 	// ClientName 非空时 chat 路径注入 X-IDE-* 四头（用量归因对齐官方桌面端）。
@@ -1054,7 +1054,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		static.Replace(newCfg.Features.ThreeDTempTokens)
 	}
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
-	up.SanitizeBrandIdentityOnly.Store(newCfg.Features.SanitizeBrandScope == "identity")
+	up.SanitizeBrandIdentityOnly.Store(newCfg.Features.SanitizeBrandScope != "all")
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)

@@ -398,10 +398,11 @@ type Config struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
 		// SanitizeBrandScope 身份类规则（品牌词 / 身份句式）的作用域：
-		//   "all"      = 所有消息角色（缺省，与旧行为逐字节一致）；
-		//   "identity" = 仅 system/developer，其余角色按用户数据原样透传
-		//               （实测 user 里的品牌词不触发上游 11‑-128，改它只是不可见的
-		//                数据损坏）。
+		//   "identity" = 仅 system/developer（**缺省**），其余角色按用户数据原样透传；
+		//   "all"      = 所有消息角色，含 user / assistant / tool —— 会上游改写用户
+		//                原文（复述原文、代码里的标识符都会变），慎用。
+		// 默认从 all 反转为 identity（issue #318）：这条规则是为 system 里的身份句写的，
+		// 套到用户数据上是静默的数据损坏；实测 user 里的品牌词并不触发 11‑-128。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
 
 		// LoginBindProxy 加号（OAuth 登录）是否绑定号池出口，缺省 true。
@@ -736,7 +737,7 @@ func Default() *Config {
 	c.Features.SanitizeBlacklistFingerprints = true
 	// 预告式收尾救援缺省开启（issue #245 的长会话断写靠它）；agent 客户端可关（#273）。
 	c.Features.NarrationEnabled = true
-	c.Features.SanitizeBrandScope = "all"
+	c.Features.SanitizeBrandScope = "identity"
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
@@ -1626,7 +1627,7 @@ func (c *Config) normalizePrompt() error {
 func (c *Config) normalizeBrandScope() error {
 	switch v := strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)); v {
 	case "", "all":
-		c.Features.SanitizeBrandScope = "all"
+		c.Features.SanitizeBrandScope = "identity"
 	case "identity":
 		c.Features.SanitizeBrandScope = "identity"
 	default:
