@@ -9,7 +9,9 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,6 +47,14 @@ func TestChatAllAccountsRuleBlockedReturns400(t *testing.T) {
 		return 500, "", false
 	})
 	h := NewHandler(Config{Pool: p, Upstream: up})
+	// 那条 no_pick WARN 必须与响应一致（issue #304）：过去写死「503 / 全部熔断」，
+	// 还把被规则挡下的号算进 cooling，一条 deny 规则就刷出成片假告警。
+	noSelectMu.Lock()
+	noSelectLast = map[string]time.Time{}
+	noSelectMu.Unlock()
+	var logs strings.Builder
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
@@ -67,6 +77,15 @@ func TestChatAllAccountsRuleBlockedReturns400(t *testing.T) {
 	// hint 必须点明是规则干的：503 那条路上看不出成因，运维排查「明明有号却失败」全靠这句。
 	if !strings.Contains(resp.Error.Hint, "model_rules: 2/2") {
 		t.Errorf("gateway_hint=%q 应带 blocked/eligible 计数", resp.Error.Hint)
+	}
+	line := logs.String()
+	for _, want := range []string{"rules_blocked=2", "cooling=0", "400 model_not_allowed", "不是池子故障"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("no_pick 日志缺少 %q: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "503") {
+		t.Errorf("日志写死了 503，实际响应是 400: %s", line)
 	}
 }
 

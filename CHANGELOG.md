@@ -2,6 +2,43 @@
 
 ## 未发布
 
+### 同步上游：按上游窗口额度百分比提前避让（#305）+ 规则拒绝不再算冷却（#304）
+
+**#305 额度百分比提前避让**（`96afee8f`）
+
+上游在每条流式响应末帧的 `usage.quota` 里给出该 (账号, 模型) 24h 窗口的**已用百分比**
+与重置时刻，只对免费/促销档模型下发。此前这个对象整段被丢弃，网关只能等撞上 6004
+才知道额度满了。
+
+- `server/logging.go` 解析 `usage.quota` 并暴露 `Quota()`；`reset_at` 的字符串与数字
+  两种写法都接，解析失败等于没观测（不留半截状态）。
+- `pool.NoteModelQuota`：percent 达到 `pool.model_quota_skip_percent` 就把该组合停车到
+  `reset_at`，**复用 6004 那张模型冷却表**（选号跳过、面板「模型锁」可见、到点自动恢复、
+  同号其它模型不受影响），并打一行 INFO 说明为什么突然不接了。
+- 全池都被这样停住时回 **429 `insufficient_quota`** + `gateway_hint model_quota_window`。
+  上游根本没回过 6004，冒充它会让客户端按上游码判断「等到重置就好」，而真实原因是
+  免费窗口快用完了 —— 所以新增 `writeOpenAIQuotaError`，`type`/`code` 都是
+  `insufficient_quota`。
+- 新配置 `pool.model_quota_skip_percent`，**0 = 关闭（默认，行为与旧版完全一致）**，
+  负数钳 0、>100 钳 100，启动与热更新两处都注入。
+
+两个已知边界（随上游一并接受）：percent 是整数粒度，阈值以下仍会烧到接近耗尽；
+`shared_models` 非空时只停当前模型，兄弟模型照样能烧同一份额度。
+
+**#304 规则拒绝不再算冷却**（`eb036ce6`）
+
+`logNoSelectable` 此前把「503 + 全部熔断」写死。而全量被 `model_rules` 拒绝时实际回的
+是 400 `model_not_allowed`，被规则挡下的号还被算进 `cooling` —— 一条 deny 规则就能刷出
+成片假告警，人第一反应是去查号池健康度。
+
+改成：选号处只置 `noPickFailed`，**错误码定稿后**再打日志并把真实的 `status` / `code`
+传进去。测试钉住：日志必须含 `rules_blocked=2` / `cooling=0` / `400 model_not_allowed`
+/ `不是池子故障`，且**不得出现 503**。
+
+**合并时踩到的坑**：`stats` 在 `recordAttempt` 闭包之后才声明，把 `NoteModelQuota` 放进
+闭包会编译不过（`undefined: stats`）—— 它只能放在流成功分支（`default:` 里）。
+
+
 ### 同步上游：延迟感知选号（TTFB EWMA 乘性因子，`dfef02e5` / #307）
 
 选号此前完全不看延迟。上游实测 300 次请求：两个号 82%/59% 的请求首字节 >4s

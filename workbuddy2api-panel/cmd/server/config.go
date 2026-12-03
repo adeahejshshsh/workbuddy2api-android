@@ -560,6 +560,12 @@ type Config struct {
 		SelectionStrategy string `json:"selection_strategy"`
 
 		CreditFloor int64 `json:"credit_floor"`
+		// ModelQuotaSkipPercent 上游 usage.quota 的「该模型 24h 窗口已用百分比」阈值
+		// （#305）。达到就把该 (账号, 模型) 停车到这个窗口的重置时刻，不必先撞 6004。
+		// 0 = 关闭（默认，行为与旧版一致）；负数钳 0，>100 钳 100。
+		// 只对上游下发 usage.quota 的模型生效（免费/促销档 `-free` 那类），付费档没有该
+		// 字段。percent 是整数粒度，且 shared_models 非空时只停当前模型。
+		ModelQuotaSkipPercent int `json:"model_quota_skip_percent"`
 		// CreditFloorByRealm 积分保底按域覆盖（issue #147）：键只认 "cn"/"global"，
 		// 未写的域回落 CreditFloor，写 0 = 该域关闭保底。
 		//
