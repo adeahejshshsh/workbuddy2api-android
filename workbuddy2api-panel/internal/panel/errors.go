@@ -109,6 +109,11 @@ func kindOf(line string) (kind, code string, sev string) {
 		}
 	} else {
 		switch {
+		case strings.Contains(line, "streak.days=0"), strings.Contains(line, "streak check failed"):
+			// 活跃上报本身已经 200，这两条是「回读连登天数」的只读自检没对上：可能当天
+			// 已计过、也可能是真被静默丢弃。归到「活跃上报失败」会让人去查账号，而账号
+			// 完全正常（issue #317）。
+			kind, sev = "活跃自检未对上（上报已 200）", sevInfo
 		case strings.Contains(line, "transport error"):
 			kind, sev = "传输失败", sevBad
 		case strings.Contains(line, "read body"):
