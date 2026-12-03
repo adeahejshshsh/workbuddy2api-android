@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/localtime"
 	"io"
 	"io/fs"
 	"log"
@@ -111,6 +112,11 @@ func listenBanner(listen, path, key string) string {
 }
 
 func main() {
+	// 时区必须在**任何日志输出之前**定好：Android/Termux 上 Go 默认 time.Local=UTC，
+	// server.log 每行与 reqlog 的 HH:MM:SS 都会比当地时间慢 8 小时，排障时对不上表。
+	// 壳侧启动网关时会注入 TZ=<系统时区 ID>，这里按它设 time.Local（见 localtime 包）。
+	tzNote := localtime.ApplyOnce() // 包初始化时已 Apply（见 localtime.init 的说明）
+
 	cfgPath := flag.String("config", "config.json", "配置文件路径（默认当前目录 config.json；不存在时自动生成推荐配置）")
 	flag.Parse()
 	// 实际生效的配置路径。必须在 flag.Parse() **之后**取值：flag.String 返回的指针在
@@ -779,6 +785,8 @@ func main() {
 	}()
 
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
+	// 时区结论单列一行：日志时间对不上当地时间时，第一件事就是确认这里解析成了什么。
+	log.Printf("时区：%s", tzNote)
 	// W5-03：内置 at-rest 密钥 + 存在 $wbEncrypted 文件时升级为启动横幅。
 	// 面板与 /status 的显式展示由 panel/server 分片接入 AtRestKeySource()；
 	// 这里保证「不带 UI 的容器/CLI 部署」也能在日志里看到这条风险。

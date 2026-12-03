@@ -14,6 +14,8 @@
 package auth
 
 import (
+	// 只为触发时区初始化：本包有包级变量会在初始化阶段打日志（见下），
+	// 那行早于 main()，必须让 localtime 的 init 先跑过。
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -25,6 +27,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	_ "github.com/linguo2625469/workbuddy2api-panel/internal/localtime"
 	"log"
 	"os"
 	"strings"
