@@ -42,12 +42,17 @@ const (
 
 // ModelRule 一条模型规则。
 type ModelRule struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Mode      string    `json:"mode"`   // deny | allow
-	Models    []string  `json:"models"` // 模型名，可带 cn:/global: 前缀（区分域）；匹配时按账号域过滤后取裸名
-	Note      string    `json:"note,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Mode   string   `json:"mode"`   // deny | allow
+	Models []string `json:"models"` // 模型名，可带 cn:/global: 前缀（区分域）；匹配时按账号域过滤后取裸名
+	// MinCredits 积分线（issue #309）：>0 时这条**黑名单**只在账号积分低于该线时生效，
+	// 高积分的号照旧能用这些模型。「低分的号别跑贵模型」是这条唯一的用途；白名单配积分线
+	// 意味着「低分的号只能用这几个」，语义与展开方式都不同（展开是运行期快照，做不到
+	// 按余额切换），所以 allow + 积分线直接拒绝，不猜运维想要哪一个。
+	MinCredits int64     `json:"min_credits,omitempty"`
+	Note       string    `json:"note,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at,omitempty"`
 }
 
 func newRuleID() string {
@@ -120,6 +125,12 @@ func normalizeRule(in ModelRule) (ModelRule, error) {
 		out.Mode = RuleModeAllow
 	default:
 		return out, errors.New("模式只能是 deny（禁用）或 allow（只允许）")
+	}
+	if out.MinCredits < 0 {
+		return out, errors.New("积分线不能为负（0 = 不限积分）")
+	}
+	if out.MinCredits > 0 && out.Mode == RuleModeAllow {
+		return out, errors.New("积分线只支持黑名单（白名单配积分线会变成「低分号只能用这几个」，语义不同，请用黑名单圈出贵模型）")
 	}
 	seen := map[string]struct{}{}
 	models := make([]string, 0, len(out.Models))
@@ -379,6 +390,7 @@ func (p *Pool) RuleAssignments() map[string][]string {
 func (p *Pool) recomputeRulesLocked() {
 	for _, e := range p.byUID {
 		e.ruleDeny = nil
+		e.ruleDenyLow = nil
 		e.ruleAllow = nil
 		e.ruleHasAllow = false
 		if len(e.ruleIDs) == 0 {
@@ -427,6 +439,18 @@ func (p *Pool) recomputeRulesLocked() {
 				if rm != "" && realm != "" && rm != realm {
 					continue
 				}
+				if r.MinCredits > 0 {
+					// 带积分线的黑名单单独存：拦不拦取决于运行期余额，不能展开进
+					// ruleDeny（那等于「永远拦」）。同一模型多条线取最高的一条：
+					// 两条都要求「低于各自的线才拦」，取高线才是并集。
+					if e.ruleDenyLow == nil {
+						e.ruleDenyLow = map[string]int64{}
+					}
+					if e.ruleDenyLow[bare] < r.MinCredits {
+						e.ruleDenyLow[bare] = r.MinCredits
+					}
+					continue
+				}
 				e.ruleDeny[bare] = struct{}{}
 			}
 		}
@@ -449,6 +473,11 @@ func (e *entry) blockedByRules(model string) bool {
 	}
 	if ruleSetHas(e.ruleDeny, model) {
 		return true // 显式禁用优先
+	}
+	// 积分线：余额低于线才拦，高积分的号不受影响。余额未知（新号还没跑过余额刷新）
+	// 按 0 算，也就是照拦——宁可暂时少用一个还没摸清余额的号，也别让它去跑贵模型。
+	if line, ok := e.ruleDenyLow[model]; ok && e.credits < line {
+		return true
 	}
 	return false
 }

@@ -5973,6 +5973,7 @@ function renderRuleList() {
         '<span class="tag ' + (deny ? 'bad' : 'ok') + '">' + (deny ? '黑名单' : '白名单') + '</span>' +
         '<b class="rule-nm">' + esc(r.name) + '</b>' +
         '<span class="note">' + r.models.length + ' 个模型 · ' + (r.accounts || 0) + ' 个账号</span>' +
+        (r.min_credits > 0 ? '<span class="note" title="带积分线的黑名单：账号积分低于该值时才禁用这些模型，高积分的号不受影响">积分 &lt; ' + r.min_credits + ' 才生效</span>' : '') +
         '<span class="grow"></span>' +
         '<button class="xs" data-act="apply">应用</button>' +
         '<button class="xs" data-act="edit">编辑</button>' +
@@ -6026,6 +6027,7 @@ async function openRuleDlg(rule) {
   $('ruleTitle').textContent = rule ? '编辑规则 · ' + rule.name : '新建规则';
   $('ruleName').value = rule ? rule.name : '';
   $('ruleMode').value = rule ? (rule.mode === 'allow' ? 'allow' : 'deny') : 'deny';
+  $('ruleCredits').value = rule && rule.min_credits > 0 ? String(rule.min_credits) : '';
   $('ruleQ').value = '';
   openVeil('ruleVeil', '#ruleName');
   $('rulePick').innerHTML = '<div class="empty"><div class="big">读取模型目录…</div></div>';
@@ -6068,11 +6070,18 @@ async function saveRule() {
   const name = ($('ruleName').value || '').trim();
   if (!name) { toast('先给规则起个名字', 'err'); $('ruleName').focus(); return; }
   if (!mrPick.size) { toast('至少勾一个模型', 'err'); return; }
+  const mode = $('ruleMode').value;
+  const minCredits = Math.max(0, Math.floor(Number($('ruleCredits').value || 0)) || 0);
+  if (mode === 'allow' && minCredits > 0) {
+    toast('积分线只支持黑名单：白名单配积分线会变成「低分号只能用这几个」', 'err');
+    return;
+  }
   const body = {
     id: mrEditing ? mrEditing.id : '',
     name,
-    mode: $('ruleMode').value,
+    mode,
     models: [...mrPick],
+    min_credits: minCredits,
   };
   // 禁用态（审查 W4F1-081）：三个保存按钮都没有防重，连点两次会重复 POST ——
   // 新建规则时 id 为空，后端可能直接建出两条同名规则。
