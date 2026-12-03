@@ -250,8 +250,10 @@ func TestModelFallbackWhenNoAccountForModel(t *testing.T) {
 
 	h := newFallbackHandler(map[string]string{"deepseek-v4.1-flash": "deepseek-v4-flash"}, up.client())
 	// 预先把 v4.1 标记为全池模型级冷却（模拟"上一次请求已撞过 6004"的稳态）。
-	h.cfg.Pool.BlockModelBackoff("u1", "deepseek-v4.1-flash", "6004 test")
-	h.cfg.Pool.CooldownModelBusy("u1", "deepseek-v4.1-flash", "6004 test")
+	// 用真实错误路径建立「全池模型级冷却」：#308 之后，跨付费档那条线只有在
+	// 全池**用量配额**停住时才降级，而 BlockModelBackoff + CooldownModelBusy 建立的
+	// 是「模型繁忙」（model_busy），不算配额 —— 那样测的就不是这条分支了。
+	h.applyErrorPolicy("u1", upstream.ErrSoftRate, rateLimit6004Body, "deepseek-v4.1-flash", nil)
 
 	rec := doFallbackChat(h, "deepseek-v4.1-flash")
 	if rec.Code != 200 {
@@ -301,5 +303,50 @@ func TestModelFallbackRealmPrefixedKey(t *testing.T) {
 		if m == "deepseek-v4-flash" {
 			t.Fatalf("global: 前缀不该在 CN 域生效，上游序列 = %v", up2.seen())
 		}
+	}
+}
+
+// TestDeepSeekFallbackWaitsForAllAccounts issue #306 / #308：4.1-flash → v4-flash
+// 这条**跨付费档**的线，只有在全池该模型都被 6004 用量配额停住时才降级。
+//
+// 理由：v4.1 的免费窗口是按账号各算各的 24h，一个号用完不等于全池用完 —— 只为它
+// 降级会把别的号还留着的额度作废，而且降到的是另一个付费档（真金白银）。
+func TestDeepSeekFallbackWaitsForAllAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		secondLimited bool
+		want          []string
+	}{
+		{"other account still available", false, []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash"}},
+		{"all accounts quota limited", true, []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &modelAwareUpstream{}
+			add := func(status int, body string) {
+				up.reply = append(up.reply, struct {
+					status int
+					body   string
+				}{status, body})
+			}
+			add(429, rateLimit6004Body)
+			if tc.secondLimited {
+				add(429, rateLimit6004Body)
+			}
+			add(200, okChatSSE)
+			h := NewHandler(Config{
+				Pool: testPoolWith(
+					&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999},
+					&auth.Auth{UID: "u2", AccessToken: "at-u2", ExpiresAt: 9999999999},
+				),
+				Upstream: up.client(), MaxRotate: 2,
+				ModelFallback: func() map[string]string {
+					return map[string]string{"deepseek-v4.1-flash": "deepseek-v4-flash"}
+				},
+			})
+			rec := doFallbackChat(h, "deepseek-v4.1-flash")
+			if got := up.seen(); rec.Code != 200 || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("status=%d model sequence=%v, want 200 and %v", rec.Code, got, tc.want)
+			}
+		})
 	}
 }
