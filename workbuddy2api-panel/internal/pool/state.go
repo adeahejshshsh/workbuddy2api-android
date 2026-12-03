@@ -845,6 +845,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Credits:                  activeCredits(e.credits, e.disabled),
 		CreditsTotal:             activeCredits(e.creditsTotal, e.disabled),
 		CreditsRaw:               e.credits,
+		LatencyEWMA:              latencySnapshot(e),
 		ReserveBlocked:           p.reserveBlocked(e, p.modelFreeOf(e, "")),
 		Priority:                 p.priorityOf(uid),
 		Share:                    p.shareOf(uid),

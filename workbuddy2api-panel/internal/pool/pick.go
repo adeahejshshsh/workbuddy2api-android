@@ -222,11 +222,14 @@ func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string, reserve
 		tier   int
 		cost1k float64
 	}
+	// 延迟基准取**本批候选**的中位 EWMA（不固定绝对值）：同池快慢是相对的，
+	// 写死 3000ms 会让「全员都快」时没人被压权、「全员都慢」时全被压成 0.15。
+	latencyRef := latencyRefLocked(cands) // 调用方已持 p.mu（见函数约定）
 	ws := make([]weighted, 0, len(cands))
 	for _, e := range cands {
 		ti, ci := costTier(e)
 		if ti == bestTier {
-			ws = append(ws, weighted{e: e, w: p.routingWeightOf(e, maxCredits, now), tier: ti, cost1k: ci})
+			ws = append(ws, weighted{e: e, w: p.routingWeightOf(e, maxCredits, now, latencyRef), tier: ti, cost1k: ci})
 		}
 	}
 	// 窗口用量降权（issue #112）：短名单排序与下面抽签用的是同一份权重，两处都套，
@@ -806,8 +809,9 @@ func (p *Pool) pickWeighted(cands []*entry, model string, maxCredits int64, uctx
 	// uctx 由调用方传入（审查 C5-11）：与短名单排序阶段共用同一份「本层全集」均值。
 	// 此前在这里调 usageCtxForEntries(cands, …) 会按**传入子集**重算均值 ——
 	// 子集均值 ≠ 全集均值，窗口降权的分母随子集组成漂移（见函数头注释）。
+	latencyRef := latencyRefLocked(cands) // 调用方已持 p.mu（见函数约定）
 	for i, e := range cands {
-		w := p.routingWeightOf(e, maxCredits, now) / p.usageDiv(e, uctx, now)
+		w := p.routingWeightOf(e, maxCredits, now, latencyRef) / p.usageDiv(e, uctx, now)
 		weights[i] = int64(w * scale)
 		total += weights[i]
 	}
@@ -831,7 +835,7 @@ func (p *Pool) pickWeighted(cands []*entry, model string, maxCredits int64, uctx
 
 // weightOf 计算单个账号的普通加权分值。
 func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
-	return p.weightOfScaled(e, maxCredits, now, 1)
+	return p.weightOfScaled(e, maxCredits, now, 1, 0)
 }
 
 // sentinelCredits 企业版「不限量」在池内的哨兵剩余量，与
@@ -860,7 +864,7 @@ func secondCredits(cands []*entry) int64 {
 
 // weightOfScaled 同 weightOf，但 credits 项乘 creditScale（1 = 原口径）。
 // 窗口内账号传 expiringCreditScale，把余额从主轴降为次轴（见该常量）。
-func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditScale float64) float64 {
+func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditScale, latencyRef float64) float64 {
 	w := 1.0
 	// 1. credits 比例 ×10（会计入 mid-credit 锚点，避免全员 0 时 credits 项为 0）。
 	// 超分母的余额钳到满权重。分母已排除哨兵，所以这里只可能命中企业「不限量」
@@ -889,6 +893,11 @@ func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditS
 	// 3.（原「成功率 ×3」因子已删，对齐上游 success-ema-review：errTotal 是终身
 	// 累计、只增不减，成功率 = successCount/(successCount+errTotal) 会让早期出过错
 	// 的号被永久压权且永不恢复；瞬时健康信号已由冷却/熔断/连败降权承接。）
+	//
+	// 4. 延迟乘数（2026-11-27）。用**乘性**而非加性项：上面几项是"加分"，若在这里做
+	// 加法，余额差 10 倍带来的优势会直接淹没延迟信号；乘法按比例缩放，快号慢号在各
+	// 余额档位下都能维持相对差距。无样本 / 临期批次 → 乘数恒为 1.0，行为不变。
+	w *= p.latencyFactor(e, latencyRef)
 	return w
 }
 
@@ -949,8 +958,8 @@ func (p *Pool) usageCtxForEntries(cands []*entry, model string, now time.Time) u
 
 // routingWeightOf 在普通账号权重上叠加快过期虚拟实例数量。prefer_expiring=false
 // 或账号无有效快过期批次时，实例数恒为 1，结果与旧 weightOf 完全一致。
-func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time) float64 {
-	w := p.weightOf(e, maxCredits, now)
+func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time, latencyRef float64) float64 {
+	w := p.weightOfScaled(e, maxCredits, now, 1, latencyRef)
 	if p.preferExpiring && expiringNow(e, now) {
 		return w * expiringVirtualSlots
 	}
