@@ -313,6 +313,7 @@ type entry struct {
 	// 从规则本体展开的运行态集合，读时无需再查规则表。
 	ruleIDs      []string
 	ruleDeny     map[string]struct{}
+	ruleDenyLow  map[string]int64 // 带积分线的黑名单：model → 积分线（低于它才拦）
 	ruleAllow    map[string]struct{}
 	ruleHasAllow bool
 	// lastCheckinDay 最近一次签到成功的本地日期（"2006-01-02"）。签到成功与上游

@@ -880,13 +880,17 @@ body.veil-open { overflow: hidden; }
 }
 .rule-note { margin-top: 6px; font-size: 11.5px; color: var(--ink-3); }
 
-/* 这个页的账号表只有三列，不该继承主账号表的 640px 下限：
-   右栏一窄就多出一条根本摇不动的横向滚动条。 */
+/* 这个页的账号表列数是固定的，不该继承主账号表的 640px 下限：
+   右栏一窄就多出一条根本摇不动的横向滚动条。
+   ⚠️ 宽度必须覆盖**每一列**：table-layout:fixed 下没写宽度的列拿不到剩余空间
+   （第 4 列「操作」曾因此整列消失，#309），列数变了这里也要跟着改。 */
 #view-modelrules .tbl-wrap { overflow-x: clip; }
 #view-modelrules table.acc { min-width: 0; table-layout: fixed; }
-#view-modelrules table.acc th:nth-child(1) { width: 42%; }
-#view-modelrules table.acc th:nth-child(2) { width: 40%; }
-#view-modelrules table.acc th:nth-child(3) { width: 18%; }
+#view-modelrules table.acc th:nth-child(1) { width: 38%; }
+#view-modelrules table.acc th:nth-child(2) { width: 12%; }
+#view-modelrules table.acc th:nth-child(3) { width: 32%; }
+#view-modelrules table.acc th:nth-child(4) { width: 18%; }
+
 #view-modelrules table.acc .who { min-width: 0; max-width: none; }
 #view-modelrules table.acc .who .nm,
 #view-modelrules table.acc .who .id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -897,6 +901,7 @@ body.veil-open { overflow: hidden; }
 .rbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .rbar > input, .rbar > select { width: auto; padding: 5px 10px; font-size: 12.5px; border-radius: 6px; }
 .rbar > #ruleName { flex: 1 1 220px; min-width: 0; }
+.rbar > #ruleCredits { flex: 0 0 180px; min-width: 0; }
 .rbar > #ruleQ { flex: 0 1 170px; min-width: 0; }
 
 /* 勾选面板：两列，长列表自己在框内滚（弹窗高度受 max-height 约束） */
@@ -2230,6 +2235,8 @@ body.veil-open { overflow: hidden; }
           <option value="deny">黑名单（禁用勾选的）</option>
           <option value="allow">白名单（只允许勾选的）</option>
         </select>
+        <input id="ruleCredits" type="number" min="0" placeholder="积分线（0 = 不限）"
+               title="只在黑名单下生效：账号积分**低于**这个值时才禁用这些模型（低分的号别跑贵模型）。留空或 0 = 不看积分">
         <input id="ruleQ" type="search" placeholder="搜索模型" aria-label="搜索模型">
       </div>
       <div class="pick-bar">
