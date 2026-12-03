@@ -114,6 +114,9 @@ type Pool struct {
 	// reserveByRealm 按域覆盖 reserveCredits（issue #147；键 "cn"/"global"）。
 	// nil/空表 = 全部回落全局阈值。
 	reserveByRealm map[string]int64
+	// modelQuotaSkipPercent 上游 usage.quota 的「已用百分比」阈值（#305，0 = 关闭）。
+	// 达到阈值就把该 (账号, 模型) 停车到窗口重置时刻——比等 6004 撞墙早一步。
+	modelQuotaSkipPercent int
 	// accountPriority 账号优先级（uid → 正整数，小 = 先消耗；issue #62）。
 	// 配了的号构成「先烧层」，层内有号可用时其余号不接单；层内烧空/冷却/停牌后自动
 	// 让位给下一层。空表 = 未配置，选号行为与旧版完全一致。
@@ -386,6 +389,20 @@ func (p *Pool) SetReserveCredits(v int64) {
 		v = 0
 	}
 	p.reserveCredits = v
+}
+
+// SetModelQuotaSkipPercent 注入「模型 24h 窗口额度已用百分比」阈值（main 从 config 注入）。
+// 0 = 关闭（默认，行为与旧版完全一致）；100 = 只有满 100% 才停。
+func (p *Pool) SetModelQuotaSkipPercent(v int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	p.modelQuotaSkipPercent = v
 }
 
 // SetReserveCreditsByRealm 注入按域覆盖表（键 "cn"/"global"）。

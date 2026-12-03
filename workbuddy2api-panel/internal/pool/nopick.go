@@ -18,6 +18,7 @@ type NoPick struct {
 	Paused       int // 暂停选号
 	Disabled     int // 已禁用
 	Cooling      int // 账号级冷却（模型级冷却走 model_blocked，不在此处）
+	RulesBlocked int // 被 model_rules 挡住（人工规则，不自愈，不是冷却）
 	InFlightFull int // 在途名额占满（pool.max_in_flight）
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
@@ -26,14 +27,15 @@ type NoPick struct {
 
 // String 紧凑单行，供日志与 503 的 gateway_hint 直接引用。
 func (n NoPick) String() string {
-	return fmt.Sprintf("total=%d healthy=%d cooling=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
-		n.Total, n.Healthy, n.Cooling, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
+	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
+		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
 }
 
 // NoPickForRealm 复刻 pick 的排除顺序给账号归类。tried 为 nil 时不计轮转。
 //
 // 判据顺序必须与 pick 一致，否则「选不到」与「归到哪一类」会自相矛盾：
-// disabled/paused → 在途占满 → 保留积分 → 健康（模型感知）→ 积分保底 → 可选。
+// disabled/paused → 在途占满 → 保留积分 → 规则拒绝 → 健康（模型感知）→ 积分保底 → 可选。
+// 规则单列出来是因为它与冷却的处置完全相反：冷却会自愈，规则不会，且规则是运维自己的意图。
 func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -59,6 +61,9 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.InFlightFull++
 		case p.reserveBlocked(e, p.modelFreeOf(e, model)):
 			n.Reserve++
+		case model != "" && e.blockedByRules(model):
+			// 规则拒绝不是冷却：混进 Cooling 会让「我把这个模型拉黑了」显示成「号全挂了」（issue #304）。
+			n.RulesBlocked++
 		case !healthy:
 			n.Cooling++
 		case p.floorBlockedForRealmModel(e, model, realm, now):

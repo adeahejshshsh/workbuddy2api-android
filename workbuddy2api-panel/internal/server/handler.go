@@ -1642,6 +1642,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// noPick 选号失败的成因拆解（issue #276）：15 个号有余额却只看到 no_healthy_account
 	// 时，得能从响应本身看出是谁挡的（保留积分 / 保底 / 在途 / 冷却 / 已试过）。
 	var noPick pool.NoPick
+	// noPickFailed 本请求是否在选号处失败过。日志等错误码定稿后再打：规则全量拒绝
+	// 走的是 400 model_not_allowed，不是 503（issue #304）。
+	noPickFailed := false
 
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
@@ -2107,7 +2110,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 健康号会把「本域全被模型级冷却挡住」掩盖成还有号可服务。
 			modelBlock = h.cfg.Pool.ModelBlockedForRealm(curModel, realm)
 			noPick = h.cfg.Pool.NoPickForRealm(curModel, realm, tried)
-			h.logNoSelectable(realm, curModel, modelBlock.Blocked, noPick)
+			// 日志等错误码定稿后再打（#304）：全量被 model_rules 拒绝时实际回的是
+			// 400 model_not_allowed，这里若写死 503 会刷出成片假告警。
+			noPickFailed = true
 			break
 		}
 		// 在途名额已在选号时**锁内占好**（PickAcquireExcludingForRealm）：此前是
@@ -2780,6 +2785,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
 				st.outcome = reqlog.OutcomeSuccess
+				// 上游把「该模型 24h 窗口已用百分比」放在末帧 usage.quota 里（#305）：
+				// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。
+				// 放这里而不是 recordAttempt 里：那段是闭包，stats 在它之后才声明。
+				if _, pct, resetAt, ok := stats.Quota(); ok {
+					h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+				}
 				// 内容抢救成功：把这次确认有效的步骤序列记下来（只在本次真的做过抢救、
 				// 且模型没被降级换掉时才记）。下次同一 system+tools 直接按原顺序回放，
 				// 不再每轮重新撞一次 11‑-128。
@@ -3408,6 +3419,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if !modelBlock.Until.IsZero() {
 			hint += "; resets at " + modelBlock.Until.Format(time.RFC3339)
 		}
+	} else if modelBlock.Blocked && modelBlockAllWindowQuota(modelBlock) {
+		// 全池该模型都是「我们自己按窗口百分比提前停的」（#305）：额度确实要等窗口
+		// 重置，但 6004 的业务码不是上游给的，不冒充 —— 用网关自己的 429 额度语义。
+		// 排在余额耗尽之后：一个号连积分都没了，比「窗口快用完」更根本。
+		// 本仓没有上游那个 `quota bool` 通道（用 quotaCode 区分上游业务码），所以这里
+		// 走 code=insufficient_quota + 429：语义与「额度用完」一致，且不冒充 6004。
+		status = http.StatusTooManyRequests
+		code = "insufficient_quota"
+		msg = "every account's free window for this model is nearly used up; retry after the window resets"
+		hint = fmt.Sprintf("model_quota_window: %d account(s) parked until their window resets", modelBlock.Count)
+		if !modelBlock.Until.IsZero() {
+			hint += "; earliest at " + modelBlock.Until.Format(time.RFC3339)
+		}
 	} else if modelBlock.Blocked {
 		// 瞬时忙（14003 模型繁忙 / 6004 模型限流）→ **可重试**语义：503 + Retry-After +
 		// code=model_busy。号还活着，只是这个模型此刻忙，客户端该等而不是换模型
@@ -3500,12 +3524,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.outcome = reqlog.OutcomeInterrupted
 		return
 	}
+	// 选号失败的告警等到这里才打：status/code 已定稿（#304）。此前在选号处就按
+	// 「modelBlock.Blocked ? 503 : 熔断」写死，而全量被 model_rules 拒绝时实际回的是
+	// 400 model_not_allowed —— 一条 deny 规则能刷出成片假告警，人第一反应是去查号池。
+	if noPickFailed {
+		h.logNoSelectable(realm, curModel, status, code, noPick)
+	}
 	if quotaCode != 0 {
 		writeModelQuotaError(w, quotaCode, msg, hint, upBrief)
 	} else if code == "upstream_busy" {
 		// 排队错误：响应头已提交时写成客户端能识别的可重试形态，见 writeUpstreamBusyError。
 		secs, _ := strconv.Atoi(w.Header().Get("Retry-After"))
 		writeUpstreamBusyError(w, secs, msg, hint, upBrief)
+	} else if code == "insufficient_quota" && quotaCode == 0 {
+		// 我们自己的窗口百分比停车（#305）：走 insufficient_quota 语义，不冒充上游 6004。
+		writeOpenAIQuotaError(w, msg, hint, upBrief)
 	} else {
 		writeOpenAIErrorFull(w, status, code, msg, hint, upBrief)
 	}
@@ -4106,6 +4139,36 @@ func writeUpstreamBusyError(w http.ResponseWriter, retryAfterSec int, msg, hint 
 	writeOpenAIErrorFull(w, http.StatusTooManyRequests, "upstream_busy", msg, hint, br)
 }
 
+// writeOpenAIQuotaError 网关自己的「额度用完」语义（#305 的窗口百分比停车）。
+//
+// 与 writeModelQuotaError 的区别：那个透出上游业务码（6004/6000 的原文），这个是
+// **我们自己的**预防性停车 —— 上游根本没回过 6004，冒充它会让客户端按上游码判断
+// 「等到重置就好」，而真实原因是免费窗口快用完了。type/code 都给 insufficient_quota，
+// 客户端（OpenAI SDK 等）据此走额度分支而不是普通 api_error。
+func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string, br *upstream.ErrorBrief) {
+	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
+		k.writeErrorFrame(http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota", msg, hint)
+		return
+	}
+	errObj := map[string]any{
+		"message": msg,
+		"type":    "insufficient_quota",
+		"code":    "insufficient_quota",
+	}
+	if hint != "" {
+		errObj["gateway_hint"] = hint
+	}
+	if br != nil {
+		if br.Code != "" {
+			errObj["upstream_code"] = br.Code
+		}
+		if br.RequestID != "" {
+			errObj["upstream_request_id"] = br.RequestID
+		}
+	}
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": errObj})
+}
+
 func writeOpenAIErrorFull(w http.ResponseWriter, status int, code, msg, hint string, br *upstream.ErrorBrief) {
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
 		k.writeErrorFrame(status, "api_error", code, msg, hint)
@@ -4309,6 +4372,21 @@ func modelBlockAllQuota(blk pool.ModelBlockStatus) bool {
 	}
 	for _, r := range blk.Reasons {
 		if !upstream.IsModelRateLimit(r) || upstream.IsModelBusy(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// modelBlockAllWindowQuota 报告「全池该模型被挡」是否清一色是 pool.NoteModelQuota 提前
+// 停的车（Reason 带 QuotaWindowReasonPrefix）。与 modelBlockAllQuota 分开是因为那个
+// 函数认的是上游业务码原文；我们自己的停车没有上游 code，只能靠自己的前缀识别。
+func modelBlockAllWindowQuota(blk pool.ModelBlockStatus) bool {
+	if !blk.Blocked || len(blk.Reasons) == 0 {
+		return false
+	}
+	for _, r := range blk.Reasons {
+		if !strings.HasPrefix(r, pool.QuotaWindowReasonPrefix) {
 			return false
 		}
 	}

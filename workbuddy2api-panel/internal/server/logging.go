@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,12 @@ type chatStatsReader struct {
 	hasCredit  bool
 	credit     float64
 	errorFrame bool
+	// 上游 usage.quota（#305）：该 (账号, 模型) 24h 免费窗口的已用百分比与重置时刻。
+	// 只在免费/促销档模型上下发，付费档没有该对象。
+	quotaModel   string
+	quotaPercent int
+	quotaReset   time.Time
+	hasQuota     bool
 	// cacheHit/cacheMiss 上游末帧 usage.prompt_cache_hit_tokens / miss_tokens，
 	// 供用量桶的命中率维度与 reqlog 逐次记录（issue #92）。
 	hasCacheHit  bool
@@ -219,6 +226,14 @@ func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
 
 // FinishReason 本流最后一个非空 finish_reason；上游没给过则为空串。
 func (s *chatStatsReader) FinishReason() string { return s.finishReason }
+
+// Quota 返回末帧 usage.quota（该账号该模型的 24h 窗口已用百分比与重置时刻）。
+//
+// percent 的口径是**已用**：新开的窗口实测为 0 而不是 100。reset_at 是字符串形式的
+// unix 秒（上游两种写法都见过，数字也接）。
+func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time, ok bool) {
+	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
+}
 
 // Credit 返回末帧 usage.credit（本次真实扣费积分）与是否缺失。
 func (s *chatStatsReader) Credit() (float64, bool) { return s.credit, s.hasCredit }
@@ -285,6 +300,11 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			Credit               *float64 `json:"credit"`
 			PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
 			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
+			Quota                *struct {
+				Model   string          `json:"model"`
+				Percent int             `json:"percent"`
+				ResetAt json.RawMessage `json:"reset_at"`
+			} `json:"quota"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
@@ -330,6 +350,35 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCacheMiss = true
 		s.cacheMiss = *chunk.Usage.PromptCacheMissTok
 	}
+	// usage.quota 只在免费/促销档模型上下发（#305）；reset_at 见过字符串与数字两种。
+	if q := chunk.Usage.Quota; q != nil && q.Percent >= 0 {
+		if resetAt, ok := unixSeconds(q.ResetAt); ok {
+			s.hasQuota = true
+			s.quotaModel = q.Model
+			s.quotaPercent = q.Percent
+			s.quotaReset = resetAt
+		}
+	}
+}
+
+// unixSeconds 解析上游的秒级时间戳（字符串或数字），失败返回零值。
+func unixSeconds(raw json.RawMessage) (time.Time, bool) {
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		var str string
+		if json.Unmarshal(raw, &str) != nil {
+			return time.Time{}, false
+		}
+		v, err2 := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		if err2 != nil {
+			return time.Time{}, false
+		}
+		n = v
+	}
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(n, 0), true
 }
 
 // CacheTokens 返回末帧 usage 的缓存命中 / 未命中 token 数。miss 缺失时按
