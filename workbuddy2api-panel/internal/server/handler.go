@@ -1529,6 +1529,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - **冷却记账**（applyErrorPolicy 的 6004 分支）→ bareModel（**限流的是原模型**！
 	//     若误记成等价模型，会把本来好好的等价模型也冷却掉，降级就白做了）
 	curModel := bareModel
+	// poolQuotaPair 判定「这次降级是不是 4.1-flash → v4-flash 那条跨档线」。
+	// 这两档的额度是**独立**的：4.1-flash 全池被 6004 停住时，换号等它的窗口重置比
+	// 直接降到 v4-flash 更该先试 —— 后者是另一个付费档，一降就是真金白银。
+	poolQuotaPair := func(to string) bool {
+		return curModel == "deepseek-v4.1-flash" && to == "deepseek-v4-flash"
+	}
 	// fallbackTried 记录本请求**已试过的降级目标**，防 A→B→A 循环。
 	// 与 tried（按账号去重）正交：降级是「同账号换模型」，故需独立追踪。
 	fallbackTried := map[string]bool{}
@@ -2009,6 +2015,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 用标志而不是直接 break，是为了让当前这次尝试照常走完记账/日志，下一轮开头再退出。
 	stopRotate := false
 
+	// tryPoolQuotaFallback 全池该模型都被 6004 用量配额停住时，先**换号等窗口**而不是
+	// 降级到另一个付费档。清 tried 让本轮重新选号（配额按 (账号,模型) 记，别的号可能还有）。
+	tryPoolQuotaFallback := func(to string) bool {
+		if !poolQuotaPair(to) || !modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) {
+			return false
+		}
+		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)",
+			logModel(curModel), logModel(to), realm)
+		applyFallback(to)
+		st.modelEff = to
+		clear(tried)
+		return true
+	}
 	for i := 0; i < h.cfg.MaxRotate+silentBudget; i++ {
 		if stopRotate {
 			break
@@ -2026,6 +2045,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			var d ratelimit.Decision
 			for hop := 0; hop < modelLimitDegradeHops; hop++ {
 				d = tr.Decide(realm, curModel)
+				// 这里**不**套 6004 的「全池额度冷却」门控（收尾修正）：这条链是运维在
+				// 面板上写下的显式意图（本地配额吃紧就换模型），跟上游有没有 6004 无关；
+				// 套上去会让「本地配额超了但还没人撞过 6004」的部署彻底不降级。
+				// 跨付费档那次额外要求（poolQuotaPair）只作用于**选号失败**那条路径。
 				if d.Action == "" || d.Action != ratelimit.ActionDegrade ||
 					d.Target == "" || fallbackTried[d.Target] {
 					break
@@ -2095,7 +2118,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// PickExcludingForRealm 直接返回 nil —— 若只在上游返回 6004 后降级，这里会
 			// **先报 503、根本走不到降级**，恰好在最需要降级的场景（全池被限流）失效。
 			// 故在「选不到号」时也尝试换模型：锁定等值模型后重新进入下一轮选号。
-			if to := fallbackTo(); to != "" {
+			if to := fallbackTo(); tryPoolQuotaFallback(to) {
+				i--
+				continue
+			} else if to != "" && !poolQuotaPair(to) {
 				log.Printf("model fallback: %s -> %s (no account for model, 6004 blocked)", logModel(curModel), logModel(to))
 				if applyFallback(to) {
 					continue
@@ -2266,7 +2292,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// ⚠️ 冷却必须记在 **bareModel**（原模型）名下——见函数内 applyErrorPolicy
 			// 调用处。若误记成等价模型，会把本来好好的等价模型也冷却掉，降级白做。
 			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) {
-				if to := fallbackTo(); to != "" {
+				// 跨付费档那条线（4.1-flash → v4-flash）不在这里降：先在池内换号等窗口，
+				// 全池都被配额停住时才由下面的 tryPoolQuotaFallback 降级。
+				if to := fallbackTo(); to != "" && !poolQuotaPair(to) {
 					// 先按原模型罚账号/记冷却（限流的是原模型），再切等价模型重试。
 					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 					savedBare := bareModel
@@ -2277,6 +2305,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						bareModel = savedBare // 冷却记账口径不变，仅 curModel 改了
 						releaseHeld()
 						log.Printf("model fallback: %s -> %s (6004 model rate limit, uid=%s)", logModel(savedBare), logModel(to), acct.UID)
+						continue
+					}
+				} else if to := fallbackTo(); to != "" && poolQuotaPair(to) {
+					// 跨付费档那条线：**先**把这次 6004 记进冷却（判「全池」要靠它），
+					// 再决定 —— 全池都被配额停住才降级，否则换号等窗口（i-- 不占名额）。
+					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+					if tryPoolQuotaFallback(to) {
+						delete(tried, acct.UID)
+						releaseHeld()
+						i--
 						continue
 					}
 				}

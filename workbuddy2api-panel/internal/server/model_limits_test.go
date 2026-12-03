@@ -27,6 +27,8 @@ func newModelLimitHandler(t *testing.T, p ratelimit.Policy) (*Handler, *ratelimi
 				return []ratelimit.UsageRow{
 					{Realm: "cn", UID: "u1", Model: "model-a", Tokens: 2, Requests: 1, FirstAt: t},
 					{Realm: "cn", UID: "u1", Model: "model-b", Tokens: 2, Requests: 1, FirstAt: t},
+					// DeepSeek 对（PR #308 的门控只在 6004 判定里生效，本地链照常降级）。
+					{Realm: "cn", UID: "u1", Model: "deepseek-v4.1-flash", Tokens: 2, Requests: 1, FirstAt: t},
 				}
 			},
 			Accounts: func() []ratelimit.Account {
@@ -145,5 +147,29 @@ func TestModelLimitsMultiHopDegrade(t *testing.T) {
 	got := up.seen()
 	if len(got) != 1 || got[0] != "model-c" {
 		t.Fatalf("应连降两级到 model-c，得到 %v", got)
+	}
+}
+
+// 本地限流链的降级**不**受「全池 6004 额度冷却」门控：那条链是运维在面板上写下的
+// 显式意图（本地配额吃紧就换模型），跟有没有账号撞过 6004 无关。PR #308 的门控只
+// 该作用于上游 6004 的降级判定——套进这条链会让「本地配额超了但还没人撞 6004」的
+// 部署彻底不降级，等于把 model_limits 的降级链关掉。
+func TestModelLimitsDegradeNotGatedByQuotaCooldown(t *testing.T) {
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{{200, okChatSSE}}}
+	h, _ := newModelLimitHandler(t, ratelimit.Policy{
+		Overrides: []ratelimit.ModelLimit{
+			manLimit("cn", "deepseek-v4.1-flash", 1, ratelimit.OnHitDegrade, "deepseek-v4-flash"),
+		},
+	})
+	h.cfg.Upstream = up.client()
+	rec := doModelLimitChat(h, "deepseek-v4.1-flash")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("degrade 后应成功，得到 %d: %s", rec.Code, rec.Body)
+	}
+	if got := up.seen(); len(got) != 1 || got[0] != "deepseek-v4-flash" {
+		t.Fatalf("出站模型应为 deepseek-v4-flash，得到 %v", got)
 	}
 }
