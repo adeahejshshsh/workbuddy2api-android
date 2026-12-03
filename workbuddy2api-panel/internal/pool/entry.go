@@ -86,6 +86,10 @@ type Status struct {
 	// 运维据此判断「下一个该启用/复活谁」，面板 tooltip 也据此说明「死号里还压着多少」
 	// （见 panel/app.js 的额度 tooltip）。两者都要，故分开。
 	CreditsRaw int64 `json:"credits_raw,omitempty"`
+	// LatencyEWMA 账号级 TTFB 指数加权移动平均（毫秒，仅流式观测；0 = 无样本）。
+	// 选号用它做**乘性**降权（见 latency.go），这里透出来只为排障时能验证
+	// 「慢号是不是真被压权了」。
+	LatencyEWMA int64 `json:"latency_ewma,omitempty"`
 	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：账号仍在池中、
 	// 照常签到/旅行，充值后自动恢复。
 	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
@@ -332,6 +336,19 @@ type entry struct {
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
 	// usedSeq 提供严格全序，与时间精度无关。运行态，不持久化。
 	usedSeq uint64
+	// latencyEWMA / hasLatency 账号级 TTFB（首字节等待）指数加权移动平均，运行态不持久化。
+	//
+	// 为什么需要（2026-11-27 实测）：选号此前完全不看延迟 —— 两个号 82%/59% 的请求首字节
+	// >4s（均值 8.6s / 6.6s），却因为余额项权重高而拿到最多流量；两个 0% 慢的号只分到
+	// 零星请求，整体 tok/s 被慢号拖到 34。
+	//
+	// 为什么用 EWMA 而不是累计平均：weightOfScaled 里删掉的「成功率 ×3」因子正是死在这个
+	// 坑上（errTotal 终身累计 ⇒ 早期出错的号被永久压权、永不恢复）。EWMA 只记近期表现，
+	// 账号变快后权重会自己爬回来。alpha=0.3 时约 10 个样本就把旧值权重压到 3% 以下。
+	//
+	// 仅流式请求喂入：非流式的「TTFB」实为全部生成耗时，与首字节渲染不同量纲。
+	latencyEWMA float64 // 毫秒；hasLatency=false 时无意义
+	hasLatency  bool
 	// breakerUntil / fails / retryCount 为熔断器运行态（不持久化）。
 	// fails 是唯一的"连续失败"计数器：任何错误喂入，达到 breakerThreshold 触发熔断（指数退避），
 	// 跨入口累计，成功/熔断/统一复活时清零（保留 retryCount 驱动退避指数）。

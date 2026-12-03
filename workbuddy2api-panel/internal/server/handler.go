@@ -1786,6 +1786,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
+		// 延迟感知路由（2026-11-27）：把流式首字节耗时喂给账号级 EWMA，供选号降权慢号。
+		// ttfb<=0 时 NoteLatency 内部直接返回 —— 非流式天然没有首帧观测，其「TTFB」是
+		// 全部生成耗时，量纲不同不能混进同一信号。
+		h.cfg.Pool.NoteLatency(uid, ttfb.Milliseconds())
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。

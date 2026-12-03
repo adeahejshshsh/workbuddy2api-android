@@ -31,9 +31,9 @@ func TestSecondCreditsIssue222(t *testing.T) {
 	now := time.Now()
 	den := secondCredits(es)
 	// 不限量号钳到满权重（1.0），普通号按真实比例，三者都必须是有限且可比的数。
-	we := p.weightOfScaled(p.byUID["ent"], den, now, 1)
-	wa := p.weightOfScaled(p.byUID["a"], den, now, 1)
-	wb := p.weightOfScaled(p.byUID["b"], den, now, 1)
+	we := p.weightOfScaled(p.byUID["ent"], den, now, 1, 0)
+	wa := p.weightOfScaled(p.byUID["a"], den, now, 1, 0)
+	wb := p.weightOfScaled(p.byUID["b"], den, now, 1, 0)
 	// 哨兵号钳到满额（= 余额最多的正常号），绝不高于它；正常号之间仍按余额分档。
 	if we > wa+0.001 {
 		t.Fatalf("哨兵号不得高于满额号：ent=%v a=%v", we, wa)
@@ -62,8 +62,8 @@ func TestSecondCreditsNormalMaxKept(t *testing.T) {
 	if got := secondCredits(es); got != 100000 {
 		t.Fatalf("secondCredits=%d want 100000（真实最大值，不是第二大）", got)
 	}
-	wBig := p.weightOfScaled(p.byUID["big"], 100000, time.Now(), 1)
-	wSmall := p.weightOfScaled(p.byUID["small"], 100000, time.Now(), 1)
+	wBig := p.weightOfScaled(p.byUID["big"], 100000, time.Now(), 1, 0)
+	wSmall := p.weightOfScaled(p.byUID["small"], 100000, time.Now(), 1, 0)
 	if wBig <= wSmall {
 		t.Fatalf("余额最多的号应更高：big=%v small=%v", wBig, wSmall)
 	}
@@ -77,7 +77,7 @@ func TestSecondCreditsSingleCandidate(t *testing.T) {
 	if got := secondCredits([]*entry{p.byUID["only"]}); got != 999 {
 		t.Fatalf("secondCredits=%d want 999", got)
 	}
-	if w := p.weightOfScaled(p.byUID["only"], 999, time.Now(), 1); w <= 1 {
+	if w := p.weightOfScaled(p.byUID["only"], 999, time.Now(), 1, 0); w <= 1 {
 		t.Fatalf("单号权重应含 credits 项，got %v", w)
 	}
 	// 单号且是哨兵：分母退化为 0，credits 项为 0 但不 panic，权重仍为正。
@@ -86,7 +86,7 @@ func TestSecondCreditsSingleCandidate(t *testing.T) {
 	if den != 0 {
 		t.Fatalf("单号哨兵分母=%d want 0", den)
 	}
-	if w := p.weightOfScaled(p.byUID["only"], den, time.Now(), 1); w <= 0 {
+	if w := p.weightOfScaled(p.byUID["only"], den, time.Now(), 1, 0); w <= 0 {
 		t.Fatalf("权重必须为正，got %v", w)
 	}
 }
