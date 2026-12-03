@@ -2,6 +2,47 @@
 
 ## 未发布
 
+### 修复：运行日志时间是 UTC，不是当地时间
+
+`server.log` 每行（以及面板「运行日志」、reqlog 的 `HH:MM:SS`）都比当地时间慢 8 小时。
+
+**根因**：Android / Termux 上没有 `/etc/localtime`，`$GOROOT/lib/time/zoneinfo.zip` 在
+运行时也不保证存在，于是 Go 的 `time.Local` 直接退化成 UTC —— 而标准库 `log` 的时间戳
+和 `time.Now().Format("15:04:05")` 都跟着 `time.Local` 走。
+
+**修法（三层，缺一层就有一处仍错）**：
+
+1. `import _ "time/tzdata"` 把时区库**编进二进制**（`.so` +150KB 压缩后），
+   `time.LoadLocation` 在任何环境都成立，不再依赖文件系统；
+2. 时区名由**壳侧**启动网关时注入 —— `GatewayService` 把
+   `java.util.TimeZone.getDefault().getID()` 写进 `TZ` 环境变量。这是唯一能拿到用户
+   真实时区的地方（网关进程自己看不到 Android 的全局设置）；
+3. 兜底读 `persist.sys.timezone`（Termux 手跑、或壳侧没传时仍能自愈）；
+   都拿不到就明确打「UTC（未取到系统时区…）」，不假装成功。
+
+**一个容易漏的点**：`internal/auth` 有 `var wbAtRestSecretKey = resolveAtRestSecretKey()`，
+它在**包初始化阶段**就打一条「使用内置 at-rest 密钥」的 WARN —— 那是进程最早的一行，
+早于 `main()`。只在 `main` 里设时区的话，整份日志只剩这一行仍是 UTC（实测确认）。
+所以 `internal/localtime` 把 `Apply()` 放进自己的 `init()`，并由 `internal/auth` 导入
+触发 —— Go 保证被导入包的 init 先于导入者的变量初始化，于是**从第一行日志起**就是本地时间。
+
+启动横幅后新增一行结论，排障时第一眼就能确认解析成了什么：
+
+```
+2026/12/03 17:00:24 时区：Asia/Shanghai（来源 TZ，UTC+8，当前 2026-12-03 17:00:24 CST）
+```
+
+**实测**（临时端口 + 数据副本，两种入口都验过）：
+
+| 启动方式 | 首行日志 | 时区结论 |
+|---|---|---|
+| `TZ=Asia/Shanghai` | `17:00:11`（= 系统时间） | 来源 TZ |
+| 不设 `TZ` | `17:00:24` | 来源 persist.sys.timezone |
+
+**已有日志的历史行不会变**：`server.log` 里 UTC 那些行仍是 UTC，新旧混排需要重启后
+自己按时间点区分（或直接删掉旧文件让它重新开始）。
+
+
 ### 同步上游：在途占满回 429 pool_busy（#316）+ 活跃自检行不再算上报失败（#317 部分）
 
 **#316 在途占满不再是「账号不可用」**（`b5f33e82`）

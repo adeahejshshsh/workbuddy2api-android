@@ -37,6 +37,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.UUID;
 
 /**
@@ -710,6 +711,10 @@ public class GatewayService extends Service {
             env.put("WB2API_RESOLV_CONF", resolv.getAbsolutePath());  // Go 纯 resolver 读它
             env.put("HOME", gwDir.getAbsolutePath());
             env.put("TMPDIR", getCacheDir().getAbsolutePath());
+            // 时区必须由我们传：Android 上没有 /etc/localtime，Go 的 time.Local 会退化成
+            // UTC，server.log 每行与面板运行日志都比当地时间慢 8 小时（用户报的就是这个）。
+            // 网关侧读 TZ → time.LoadLocation → time.Local（见 internal/localtime）。
+            env.put("TZ", TimeZone.getDefault().getID());
 
             Process p = pb.start();
             proc = p;
