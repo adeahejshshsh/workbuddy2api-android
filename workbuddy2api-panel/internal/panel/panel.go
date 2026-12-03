@@ -1170,6 +1170,24 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 付费变体（ModelRateLimitCap.paidId，见 upstream/clientpick.go）：客户端菜单把它们
+	// 并进 freeId 那一行；面板这里再列一次是因为面板列表自己拼（不读 /v1/models），
+	// 且这行要和其它行一样带繁忙度/倍率上下文（#310）。放在繁忙度之后：付费 id 不参与
+	// /v2/chat/busy 观测（它本就不是菜单行，多送一个 id 只会换来一条无意义的失败）。
+	for _, realm := range []string{"cn", "global"} {
+		if realm == "global" && !p.cfg.Upstream.GlobalEnabled {
+			continue
+		}
+		for _, mi := range p.cfg.Upstream.PaidVariantModels(realm) {
+			if skip, _ := p.tierHidden(mi.ID, realm, showHidden); skip {
+				continue
+			}
+			e := panelModelEntry(realm, mi, nil, "", nil)
+			e["paid_variant_of"] = realm + ":" + mi.PaidVariantOf
+			out = append(out, e)
+		}
+	}
+
 	if len(out) == 0 {
 		if len(fetchErrs) > 0 {
 			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))

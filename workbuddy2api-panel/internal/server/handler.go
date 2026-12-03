@@ -1191,6 +1191,10 @@ func (h *Handler) modelList() []map[string]any {
 		}
 	}
 	out = append(out, h.generationModelEntries()...)
+	// 付费变体（ModelRateLimitCap.paidId）：官方客户端把付费档并进免费那一行，
+	// 所以它不在客户端菜单里；但网关用户可以显式点名它、按积分续跑（#310），
+	// 不列出来客户端就发现不了。与出图条目同形态：纯附加字段，不改既有条目。
+	out = append(out, h.paidVariantEntries()...)
 	disambiguatePromoNames(out)
 	return out
 }
@@ -1265,6 +1269,44 @@ func (h *Handler) generationModelEntries() []map[string]any {
 			applyModelsDevShape(entry, mi, nil, kind == "image")
 			if kind == "video" {
 				entry["modalities"] = map[string]any{"output": []any{"video"}}
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// paidVariantEntries /v1/models 里的付费变体条目（来自目录解析时旁路留存的
+// ModelRateLimitCap.lines，零额外上游请求；尚未探测过该域时为空）。
+//
+// 官方客户端把它并进 freeId 那一行、撞免费额度后自己切过去，所以这些 id 不在
+// 菜单里（clientpick.allows 照旧滤掉，不进 auto/preset 候选链）；但网关用户
+// 点名就能调，只能靠试才发现得不偿失（#310）。名字加「（付费）」后缀：它与
+// 免费档同名时，客户端下拉里两行长得一样，选错就悄悄按积分计费。
+func (h *Handler) paidVariantEntries() []map[string]any {
+	if h.cfg.Upstream == nil {
+		return nil
+	}
+	realms := []string{"cn"}
+	if h.cfg.GlobalEnabled {
+		realms = append(realms, "global")
+	}
+	var out []map[string]any
+	for _, realm := range realms {
+		for _, mi := range h.cfg.Upstream.PaidVariantModels(realm) {
+			if h.modelHidden(realm, mi.ID) || !h.modelAllowed(realm, mi.ID) {
+				continue
+			}
+			entry := map[string]any{
+				"id":              realm + ":" + mi.ID,
+				"object":          "model",
+				"created":         1753600000,
+				"owned_by":        "workbuddy",
+				"paid_variant_of": realm + ":" + mi.PaidVariantOf,
+			}
+			entry = applyModelInfoFields(entry, mi)
+			if mi.Name != "" {
+				entry["name"] = mi.Name + "（付费）"
 			}
 			out = append(out, entry)
 		}

@@ -214,7 +214,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		ch := make(chan probeResult, 1)
 		go func() {
 			// chatBase 已按 realm 切 global base。
-			byID, _, perr := c.fetchV3ConfigModelMap(a, ua)
+			byID, pick, perr := c.fetchV3ConfigModelMap(a, ua)
 			if perr != nil {
 				ch <- probeResult{err: perr}
 				return
@@ -222,6 +222,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 			// 出图模型旁路留存（/v1/models 以 image_generation 标记列出），照旧不进
 			// 对话列表。必须在可见性过滤前做：媒体模型不在 agent 菜单里。
 			c.stashGenerationModels("global", sortedInfos(byID))
+			c.stashPaidVariants("global", pick, byID) // 付费变体旁路留存（#310）
 			ids := make([]string, 0, len(byID))
 			outInfos := make([]ModelInfo, 0, len(byID))
 			for _, mi := range byID {
