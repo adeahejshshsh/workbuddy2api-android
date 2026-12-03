@@ -28,7 +28,10 @@
 // 私有化部署）我们无从得知客户端会显示什么，此时宁可照旧全列也不臆造白名单。
 package upstream
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // autoModeIDs 客户端当作「自动模式」开关、不画成菜单行的 id
 // （渲染层 isAutoModelId 集合去掉三个速度预设后的余集）。
@@ -60,8 +63,8 @@ type v3RateLimitLine struct {
 // clientPick 一次 /v3/config 响应推导出的「客户端菜单可见集合」。
 // nil 表示上游没给 agents（无从判定），调用方按既有全量口径处理。
 type clientPick struct {
-	order []string        // 默认 agent 的 models 原序
-	paid  map[string]bool // ModelRateLimitCap 的 paidId 集合（不单列）
+	order []string          // 默认 agent 的 models 原序
+	paid  map[string]string // ModelRateLimitCap 的 paidId → freeId（不单列，只旁路留存）
 }
 
 // newClientPick 从 agents + rate-limit lines 推导可见性；没有可用 agents 时返回 nil。
@@ -70,15 +73,16 @@ func newClientPick(agents []v3ConfigAgent, lines []v3RateLimitLine) *clientPick 
 	if ag == nil || len(ag.Models) == 0 {
 		return nil
 	}
-	p := &clientPick{order: make([]string, 0, len(ag.Models)), paid: map[string]bool{}}
+	p := &clientPick{order: make([]string, 0, len(ag.Models)), paid: map[string]string{}}
 	for _, id := range ag.Models {
 		if s := strings.TrimSpace(id); s != "" {
 			p.order = append(p.order, s)
 		}
 	}
 	for _, ln := range lines {
-		if s := strings.TrimSpace(ln.PaidID); s != "" {
-			p.paid[s] = true
+		paid, free := strings.TrimSpace(ln.PaidID), strings.TrimSpace(ln.FreeID)
+		if paid != "" {
+			p.paid[paid] = free
 		}
 	}
 	if len(p.order) == 0 {
@@ -120,7 +124,7 @@ func (p *clientPick) allows(id string) bool {
 	if id == "" {
 		return false
 	}
-	if isAutoModeID(id) || p.paid[id] {
+	if _, isPaid := p.paid[id]; isAutoModeID(id) || isPaid {
 		return false
 	}
 	for _, o := range p.order {
@@ -135,6 +139,74 @@ func (p *clientPick) allows(id string) bool {
 		}
 	}
 	return false
+}
+
+// paidVariantInfos 把 ModelRateLimitCap 里那些**真实存在于目录**的 paidId 变成带
+// PaidVariantOf 标记的条目（按 id 稳定排序；免费 id 未下发时仍标注，面板靠它显示
+// 「谁的付费变体」）。它们不进客户端菜单（不进 auto/preset 候选链），但面板与
+// /v1/models 都单列：用户点名它就能按积分续跑，列表里没有就只能靠试（#310）。
+func (p *clientPick) paidVariantInfos(byID map[string]ModelInfo) []ModelInfo {
+	if p == nil || len(p.paid) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(p.paid))
+	for id := range p.paid {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ModelInfo, 0, len(ids))
+	for _, id := range ids {
+		mi, ok := byID[id]
+		if !ok {
+			continue
+		}
+		mi.PaidVariantOf = p.paid[id]
+		out = append(out, mi)
+	}
+	return out
+}
+
+// stashPaidVariants 留存本次探测到的付费变体条目（按 realm 合并，幂等）。
+// 与 stashGenerationModels 同因：这批条目被菜单口径滤掉，过滤之后就再也拿不到，
+// 必须在滤掉之前留一份，否则面板无从列出它们。
+func (c *Client) stashPaidVariants(realm string, pick *clientPick, byID map[string]ModelInfo) {
+	infos := pick.paidVariantInfos(byID)
+	if len(infos) == 0 {
+		return
+	}
+	c.paidVariantMu.Lock()
+	defer c.paidVariantMu.Unlock()
+	merged := map[string]ModelInfo{}
+	for _, m := range c.paidVariants[realm] {
+		merged[m.ID] = m
+	}
+	for _, m := range infos {
+		merged[m.ID] = m
+	}
+	ids := make([]string, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ModelInfo, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, merged[id])
+	}
+	if c.paidVariants == nil {
+		c.paidVariants = map[string][]ModelInfo{}
+	}
+	c.paidVariants[realm] = out
+}
+
+// PaidVariantModels 返回该 realm 已留存的付费变体（PaidVariantOf 已填好）。
+// 只给面板用：/v1/models 维持客户端菜单口径，不列这些 id。
+func (c *Client) PaidVariantModels(realm string) []ModelInfo {
+	c.paidVariantMu.Lock()
+	defer c.paidVariantMu.Unlock()
+	src := c.paidVariants[realm]
+	out := make([]ModelInfo, len(src))
+	copy(out, src)
+	return out
 }
 
 // ordered 按客户端菜单顺序返回可见 id，只保留 byID 里真实存在的条目

@@ -160,3 +160,27 @@ func TestClientPickIntlMenuOrder(t *testing.T) {
 		t.Fatalf("ordered = %v want %v", got, want)
 	}
 }
+
+// TestPaidVariantStashedOutOfMenu 付费变体（ModelRateLimitCap.paidId，#310）：
+// 菜单口径不变（hy3-x 仍不进对话列表），但要在旁路留存里带 PaidVariantOf 标记，
+// 面板据此单列「付费变体」行——免费额度撞顶后按积分续跑只能靠点名这个 id，
+// 不留存就没地方告诉用户它存在。
+func TestPaidVariantStashedOutOfMenu(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, cnV3ConfigFixture), nil
+	})
+	a := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "copilot.tencent.com"}
+	infos, err := c.fetchV3Models(a)
+	if err != nil {
+		t.Fatalf("fetchV3Models: %v", err)
+	}
+	for _, mi := range infos {
+		if mi.ID == "hy3-x" {
+			t.Fatalf("对话列表里不该出现付费变体：%v", idsOf(infos))
+		}
+	}
+	paid := c.PaidVariantModels("cn")
+	if len(paid) != 1 || paid[0].ID != "hy3-x" || paid[0].PaidVariantOf != "hy3" {
+		t.Fatalf("PaidVariantModels(cn)=%+v want [hy3-x 标记 hy3]", paid)
+	}
+}

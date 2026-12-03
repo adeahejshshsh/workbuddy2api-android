@@ -2,6 +2,25 @@
 
 ## 未发布
 
+### 同步上游：付费变体单列（#310，`47e040ed` + `a14fbed5`）
+
+上游的 `productFeaturesConfig.ModelRateLimitCap.lines` 给出 `freeId → paidId` 映射：免费额度
+撞顶后客户端从免费档切到付费档，**两个 id 在菜单里只占一行**（paidId 不单列）。
+
+本仓此前用 `_` 把这批数据丢了，于是「免费额度用完还能按积分续跑」这件事没人知道，
+只能靠试。
+
+- `upstream/clientpick.go` 旁路留存 `paidVariantInfos`（数据在 `fetchV3ConfigModelMap` 里
+  本来就有，此前被丢弃），cn / global 两条探测路径都接上。
+- `ModelInfo` 新增 `PaidVariantOf`，`Client` 新增 `paidVariants` 表；
+  `PaidVariantModels(realm)` 供面板与 `/v1/models` 读取。
+- `/v1/models` 与面板「模型与档位」都**单列**这一行，打 `paid_variant_of` 标记；
+  前端加「付费变体」徽标，tooltip 说明「免费额度撞顶后用它按积分继续跑」。
+- 付费 id **不参与** `/v2/chat/busy` 观测：它本就不是菜单行，多送一个 id 只会换来一条
+  无意义的失败。
+
+## 未发布
+
 ### 同步上游：跨付费档降级前先等池内配额（#308 / #306，`48de20c5` + `6d311820`）
 
 `deepseek-v4.1-flash` → `deepseek-v4-flash` 是**跨付费档**的一条线：前者是有免费
