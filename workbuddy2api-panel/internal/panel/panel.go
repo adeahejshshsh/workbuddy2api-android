@@ -105,6 +105,10 @@ type Config struct {
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
 	RescueToday func() map[string]int
 
+	// ReleaseRestriction 立即解除 11140 风控连坐的域级暂停（见 server/restrict.go）；
+	// nil 时该接口返回 501。返回「域 → 原本剩余时长」，空 map = 本来就没暂停。
+	ReleaseRestriction func() map[string]string
+
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。

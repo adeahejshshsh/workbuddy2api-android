@@ -72,7 +72,9 @@ func (r *Recorder) ModelWindow(w Window) []ModelUsage {
 		key := modelUsageKey{
 			realm: strings.ToLower(strings.TrimSpace(b.Realm)),
 			uid:   b.UID,
-			model: canonicalUsageModel(b.Model),
+			// 归并口径与 /panel/api/usage 的 ByModel 一致（同一个上游模型不该
+			// 因为调用名不同在两处被拆成两行）。
+			model: r.statsModel(b.Realm, b.Model),
 		}
 		// 值类型累加：桶数多、并发低，指针 map 换不来什么，反而多一层解引用与生命周期。
 		cur := agg[key]

@@ -886,7 +886,11 @@ func (r *continueReader) finishStream(sawDone bool) {
 	}
 	r.tail = nil
 	if r.usage != nil {
-		raw, _ := json.Marshal(map[string]any{"id": r.id, "object": "chat.completion.chunk", "choices": []any{}, "usage": r.usage})
+		// 空 choices 的纯 usage 帧：带上一个空 delta 的 choice（严格客户端见 [] 判整轮失败）。
+		// 不带 finish_reason——空值也像个终态，会污染按该字段计收尾的客户端与日志。
+		raw, _ := json.Marshal(map[string]any{"id": r.id, "object": "chat.completion.chunk",
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}}},
+			"usage":   r.usage})
 		r.emit(string(raw))
 	}
 	// 末段上游显式发了 [DONE]（正常收尾）就把它交给下游：StreamHint 只在「没见到 [DONE] 也

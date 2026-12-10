@@ -499,6 +499,22 @@ func main() {
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
 	usagePath := usagePathFor(cfg.StateFile)
 	rec := usage.New(usagePath)
+	// 统计层模型别名归并（models.merge_aliases_in_usage）：只改报表口径，不动路由。
+	if cfg.Models.MergeAliasesInUsage {
+		aliases := livecfg.NormalizeModelAliases(cfg.Models.Aliases)
+		rec.SetAliasMerge(func(realm, model string) string {
+			if aliases == nil {
+				return ""
+			}
+			if v, ok := aliases[realm+":"+strings.ToLower(model)]; ok {
+				return v
+			}
+			if v, ok := aliases[strings.ToLower(model)]; ok {
+				return v
+			}
+			return ""
+		})
+	}
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())

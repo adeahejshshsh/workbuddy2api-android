@@ -172,3 +172,36 @@ func (h *Handler) realmHealthy(realm string) int {
 	_, healthy, _, _, _ := h.cfg.Pool.CountsDetailedForRealm(realm)
 	return healthy
 }
+
+// ReleaseRestriction 立即解除所有域的 11140 连坐暂停（面板按钮的唯一入口）。
+// 返回被解除的域与原本剩余时长；没有暂停时为空 map。网关自身没有任何自动解除
+// 之外的路径——这是给操作者「我看过了，这一波过去了」的手动出口。
+func (h *Handler) ReleaseRestriction() map[string]string {
+	return h.restrict.release()
+}
+
+// release 立即解除所有域的暂停（面板「一键解除」）：清掉截止时刻，连坐计数与
+// 连续触发 streak 一并归零 —— 人工判断「这一波过去了」就该从 30 秒基数重来，
+// 否则下一次误判会直接按上一波的加码倍数封 10 分钟。
+// 返回被解除的域与原本剩余时长，供面板回显（没有暂停时为空 map）。
+func (g *restrictionGate) release() map[string]string {
+	now := time.Now()
+	g.mu.Lock()
+	out := map[string]string{}
+	for realm, st := range g.m {
+		if st == nil {
+			continue
+		}
+		if d := st.until.Sub(now); d > 0 {
+			out[realm] = d.Round(time.Second).String()
+		}
+		st.until = time.Time{}
+		st.hits = map[string]time.Time{}
+		st.streak = 0
+	}
+	g.mu.Unlock()
+	if len(out) > 0 {
+		log.Printf("WARN: [server] restriction hold released manually: %v", out)
+	}
+	return out
+}

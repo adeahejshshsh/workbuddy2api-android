@@ -296,6 +296,10 @@ type Config struct {
 		// 只作用于 chat 主路径；显式 cn: / global: 前缀与别名目标永不被改写。
 		// 面板保存后经 livecfg 热生效，无需重启。
 		BareRealm string `json:"bare_realm"`
+		// MergeAliasesInUsage 统计层模型别名归并：用量页与模型窗口额度按上面的
+		// 「模型映射」把客户端名并到真实模型，同一个上游模型不再因为调用名不同分成
+		// 多行。只改报表口径、不动路由，保存即热生效。
+		MergeAliasesInUsage bool `json:"merge_aliases_in_usage"`
 	} `json:"models"`
 
 	// Thinking 网关思考档位策略（issue #18 / #21）。网关按模型声明的

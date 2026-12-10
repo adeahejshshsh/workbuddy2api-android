@@ -82,6 +82,7 @@ func TestContinueReaderTextCutContinues(t *testing.T) {
 	// 携带的整个上下文重复计入，客户端按 usage 判上下文压力会提前压缩。
 	var usageFrames int
 	var usage map[string]any
+	var usageChoices []any
 	for _, f := range strings.Split(s, "\n\n") {
 		line, ok := strings.CutPrefix(f, "data: ")
 		if !ok || line == "" || line == "[DONE]" {
@@ -94,10 +95,16 @@ func TestContinueReaderTextCutContinues(t *testing.T) {
 		if u, ok := obj["usage"].(map[string]any); ok {
 			usageFrames++
 			usage = u
+			usageChoices, _ = obj["choices"].([]any)
 		}
 	}
 	if usageFrames != 1 {
 		t.Fatalf("usage 帧数=%d want 1:\n%s", usageFrames, s)
+	}
+	// 纯 usage 帧不能是 `"choices":[]`：规范允许，但严格客户端（Antigravity 等）
+	// 见到空数组就整轮报 "no choices in chunk"。
+	if len(usageChoices) == 0 {
+		t.Fatalf("usage 帧的 choices 不能是空数组:\n%s", s)
 	}
 	if usage["prompt_tokens"] != float64(20) || usage["completion_tokens"] != float64(12) || usage["total_tokens"] != float64(32) {
 		t.Fatalf("usage 合并=%v want prompt=20 completion=12 total=32", usage)

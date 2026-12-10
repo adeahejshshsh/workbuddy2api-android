@@ -1031,6 +1031,9 @@ body.veil-open { overflow: hidden; }
       <li><a href="#quotascan" data-view="quotascan">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 8h3l2-4 2 8 2-4h3"/></svg>
         额度扫描</a></li>
+      <li><a href="#restrict" data-view="restrict">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M5.5 5.5l5 5"/></svg>
+        连坐暂停</a></li>
       <li><a href="#balhist" data-view="balhist">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 11.5 6 7l3 2.6L14 4.5"/><path d="M14 8.5v-4h-4"/></svg>
         余额趋势</a></li>
@@ -1551,6 +1554,18 @@ body.veil-open { overflow: hidden; }
             </tr></thead>
             <tbody id="qsBody"></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-restrict" hidden>
+      <div class="box">
+        <header><h3>风控连坐暂停</h3><span class="grow"></span><span class="note" id="restrictNote" role="status"></span></header>
+        <div class="pad">
+          <div class="inline">
+            <button type="button" id="btnRestrictRelease">立即解除暂停</button>
+            <span class="hint">11140 连坐暂停期间本域的 chat 请求直接 503；确认这一波已经过去再点此恢复派发。连坐计数与退避倍数会一并归零（下次触发重新从 30 秒起）。</span>
+          </div>
         </div>
       </div>
     </section>
