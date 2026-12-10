@@ -32,7 +32,7 @@ func TestReadAfterCloseKeepsIdleConnections(t *testing.T) {
 	do := func() (reused bool) {
 		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(c httptrace.GotConnInfo) { reused = c.Reused }})
 		req, _ := http.NewRequestWithContext(ctx, "GET", target.URL, nil)
-		resp, err := m.Do(&http.Client{Timeout: 3 * time.Second}, req, "u", "cn")
+		resp, err := m.Do(&http.Client{Timeout: 3 * time.Second}, req, "u", "cn", "")
 		if err != nil {
 			t.Fatal(err)
 		}

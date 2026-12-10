@@ -36,8 +36,21 @@ func (m *Manager) SetTLSOver(f TLSOverFunc) {
 	}
 }
 
-func (m *Manager) transportLocked(n node) (*http.Transport, error) {
-	if tr := m.transports[n.ID]; tr != nil {
+// transportKey 把节点与凭据键拼成 transport 缓存的键。
+//
+// 只按节点缓存会让同一代理节点上的所有账号共用一条 TCP/TLS —— 上游在一条连接上
+// 先后看到两个 Authorization，正是按凭据隔离要消除的现象（见 upstream/connpool.go）。
+// poolKey 为空时退化为原行为（未启用隔离）。
+func transportKey(nodeID, poolKey string) string {
+	if poolKey == "" {
+		return nodeID
+	}
+	return nodeID + "\x00" + poolKey
+}
+
+func (m *Manager) transportLocked(n node, poolKey string) (*http.Transport, error) {
+	k := transportKey(n.ID, poolKey)
+	if tr := m.transports[k]; tr != nil {
 		return tr, nil
 	}
 	u, err := parseURL(n.URL)
@@ -147,7 +160,7 @@ func (m *Manager) transportLocked(n node) (*http.Transport, error) {
 			return handshake(ctx, raw, addr) // 握手用原始主机名（socks5 在隧道里已就地解析成 IP）
 		}
 	}
-	m.transports[n.ID] = tr
+	m.transports[k] = tr
 	return tr, nil
 }
 
@@ -234,12 +247,16 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // Do selects once before Client.Do so redirects and the response body keep the route.
 // The caller's Client is copied; shared clients and live transports are never mutated.
-func (m *Manager) Do(client *http.Client, req *http.Request, uid, realm string) (*http.Response, error) {
+// Do 经代理出站。poolKey 是账号的连接池隔离键（见 upstream/connpool.go 的 credKey）：
+// 同一个代理节点上，不同 poolKey 的请求绝不共用一条 TCP/TLS 连接——否则上游在一条
+// 连接上先后看到两个 Authorization，连接层的身份隔离就白做了。poolKey 为空时退化为
+// 「一节点一条池」（未启用隔离，或调用方没有账号身份，如登录探活）。
+func (m *Manager) Do(client *http.Client, req *http.Request, uid, realm, poolKey string) (*http.Response, error) {
 	m.mu.Lock()
 	n, proxied, err := m.selectLocked(uid, realm)
 	var tr *http.Transport
 	if err == nil && proxied {
-		tr, err = m.transportLocked(n)
+		tr, err = m.transportLocked(n, poolKey)
 	}
 	m.mu.Unlock()
 	if err != nil {
@@ -265,7 +282,7 @@ func (m *Manager) route(ctx context.Context, uid, realm, poolKey string) (node, 
 	wait := err != nil && m.probeStarted && !m.probeDone && m.unprobedLocked()
 	var tr *http.Transport
 	if err == nil && proxied {
-		tr, err = m.transportLocked(n)
+		tr, err = m.transportLocked(n, poolKey)
 	}
 	m.mu.Unlock()
 	if !wait {
@@ -284,7 +301,7 @@ func (m *Manager) route(ctx context.Context, uid, realm, poolKey string) (node, 
 	defer m.mu.Unlock()
 	n, proxied, err = m.selectLocked(uid, realm)
 	if err == nil && proxied {
-		tr, err = m.transportLocked(n)
+		tr, err = m.transportLocked(n, poolKey)
 	}
 	return n, proxied, tr, err
 }
@@ -381,7 +398,8 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
-	tr, err := m.transportLocked(*found)
+	// 健康探测用空 poolKey：探测不携带账号凭据，不需要按账号分池。
+	tr, err := m.transportLocked(*found, "")
 	if err != nil {
 		m.mu.Unlock()
 		return err
