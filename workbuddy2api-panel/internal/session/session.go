@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/jsonscan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 )
 
@@ -63,8 +64,10 @@ type Config struct {
 	GCInterval time.Duration
 	// HistoryDepth 每个会话保留几个候选账号（MRU 列表长度）。<=0 用 DefaultHistoryDepth。
 	HistoryDepth int
-	Store        redisstore.Store
-	Available    func() []string
+	// MaxMessages 超过该消息条数的请求不参与粘性绑定（0 = 不限，默认）。
+	MaxMessages int
+	Store       redisstore.Store
+	Available   func() []string
 	// AvailableForModel 按请求模型返回"在该模型上可用"的账号（healthy 且未占满在途，
 	// 且未被该模型限流/限额）。nil 时回落 Available（无模型维度，行为与引入前一致）。
 	//
@@ -107,6 +110,9 @@ func New(cfg Config) *Router {
 	}
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = 5 * time.Minute
+	}
+	if cfg.MaxMessages < 0 {
+		cfg.MaxMessages = 0
 	}
 	if cfg.HistoryDepth <= 0 {
 		cfg.HistoryDepth = DefaultHistoryDepth
@@ -603,6 +609,21 @@ func hashIndex(key string, n int) int {
 // （user 维度粒度过粗——一个 user 的全部并行对话会被钉到同一账号），若派生路径不设
 // 此闸，只发 user_id 的请求会借内容哈希重新获得粘性，使该契约在 fallback 路径失效
 // （上游 #169 同款回归修正）。这类客户端回落加权轮换。
+// TooLongForStick 消息条数超过 max 的请求不参与粘性（max<=0 = 不限）。
+//
+// 超长会话本身前缀缓存价值低，而粘性会让它长期占住一个号。数不清（非法 body /
+// 没有 messages 数组）时**不做判断**，保持原行为 —— 不要把一个畸形请求当成 0 条。
+func TooLongForStick(body []byte, max int) bool {
+	if max <= 0 {
+		return false
+	}
+	n, ok := jsonscan.CountMessages(body, max)
+	if !ok {
+		return false
+	}
+	return n > max
+}
+
 func ExtractKey(body []byte) string {
 	return ExtractKeyScoped(body, "")
 }

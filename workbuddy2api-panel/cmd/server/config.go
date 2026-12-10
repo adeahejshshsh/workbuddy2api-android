@@ -615,6 +615,8 @@ type Config struct {
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
 		// HistoryDepth 每个会话保留几个候选账号（MRU 列表长度），默认 3。
 		HistoryDepth int `json:"history_depth"`
+		// MaxMessages 超过该消息条数的请求不参与粘性（0 = 不限）。
+		MaxMessages int `json:"max_messages"`
 	} `json:"session_sticky"`
 
 	// 解析后
