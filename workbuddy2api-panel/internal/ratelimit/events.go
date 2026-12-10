@@ -21,11 +21,16 @@ import (
 // 上游 6004 响应本身通常没有 usage，所以不能把这次失败请求当成一次有 token 的
 // 成功请求。CreditSamples=0 表示没有观测到积分样本，页面必须显示「—」。
 type LimitEvent struct {
-	At            time.Time `json:"at"`
-	Realm         string    `json:"realm,omitempty"`
-	UID           string    `json:"uid,omitempty"`
-	Model         string    `json:"model"`
-	Source        string    `json:"source"` // upstream_6004 | upstream_429 | local_quota | pool_credit
+	At     time.Time `json:"at"`
+	Realm  string    `json:"realm,omitempty"`
+	UID    string    `json:"uid,omitempty"`
+	Model  string    `json:"model"`
+	Source string    `json:"source"` // 见 LimitSource* 常量
+	// Scope 区分「整池」与「单账号」：池级事件（本地配额全满 / 积分保底）不该带 uid，
+	// 否则同一件事会被按账号拆成 N 条。
+	Scope string `json:"scope,omitempty"`
+	// Count 同一窗口内被合并的次数（合并后只留一条，At 取最后一次）。
+	Count         int       `json:"count,omitempty"`
 	Tokens        int64     `json:"tokens,omitempty"`
 	Credits       float64   `json:"credits,omitempty"`
 	CreditSamples int64     `json:"credit_samples,omitempty"`
@@ -39,6 +44,24 @@ type LimitEvent struct {
 const (
 	limitEventsVersion = 1
 	maxLimitEvents     = 300
+	// LimitSource* 事件来源标签。上游与本地必须分开：处置完全不同 ——
+	// 上游要等窗口，本地要调配额或降级。6004 与普通 429 也分开（模型额度 vs 瞬时限速）。
+	LimitSourceUpstream6004 = "upstream_6004"
+	LimitSourceUpstream429  = "upstream_429"
+	LimitSourceLocalQuota   = "local_quota"
+	LimitSourceLocalHold    = "local_hold"
+	LimitSourcePoolCredit   = "pool_credit"
+	// LimitEventScopeAccount / Pool 事件的粒度：单账号 vs 整池。
+	// 池级事件不带 uid，否则同一件事会被按账号拆成 N 条。
+	LimitEventScopeAccount = "account"
+	LimitEventScopePool    = "pool"
+	// limitEventMergeWindow 同 key 事件在这个窗口内合并成一条（计数 +1，At 取最新）。
+	// 窗口太大会把「上午一次、下午一次」也并掉，看不出频次；太小则同一波风控刷出几十条。
+	limitEventMergeWindow = 10 * time.Minute
+	// limitEventSaveEvery 合并写入的落盘节流：合并命中时不必每次都写盘。
+	limitEventSaveEvery = time.Minute
+	// limitEventReasonMax 上游 body 可能很长，而面板每 5 秒全量拉一次 —— 落账边界统一截断。
+	limitEventReasonMax = 200
 )
 
 type limitEventFile struct {
@@ -116,13 +139,61 @@ func (t *Tracker) RecordLimitEvent(ev LimitEvent) {
 		return
 	}
 
+	// 上游 body 可能很长，而面板每 5 秒全量拉一次；在落账边界统一截断，
+	// 避免把原始错误体反复推给面板。
+	if len(ev.Reason) > limitEventReasonMax {
+		ev.Reason = ev.Reason[:limitEventReasonMax] + "…"
+	}
+
 	t.mu.Lock()
-	t.events = append(t.events, ev)
+	merged := false
+	for i := len(t.events) - 1; i >= 0; i-- {
+		prev := &t.events[i]
+		if !sameLimitEventKey(*prev, ev) {
+			continue
+		}
+		delta := ev.At.Sub(prev.At)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > limitEventMergeWindow {
+			continue
+		}
+		if prev.Count < 1 {
+			prev.Count = 1
+		}
+		prev.Count += ev.Count
+		prev.At = ev.At
+		prev.Tokens = ev.Tokens
+		prev.Credits = ev.Credits
+		prev.CreditSamples = ev.CreditSamples
+		prev.Requests = ev.Requests
+		prev.UpstreamCode = ev.UpstreamCode
+		prev.ResetAt = ev.ResetAt
+		prev.Reason = ev.Reason
+		prev.RequestID = ev.RequestID
+		merged = true
+		break
+	}
+	if !merged {
+		t.events = append(t.events, ev)
+	}
 	if len(t.events) > maxLimitEvents {
 		t.events = t.events[len(t.events)-maxLimitEvents:]
 	}
+	saveDelta := ev.At.Sub(t.lastEventAt)
+	if saveDelta < 0 {
+		saveDelta = -saveDelta
+	}
+	saveNeeded := !merged || t.lastEventAt.IsZero() || saveDelta >= limitEventSaveEvery
+	if saveNeeded {
+		t.lastEventAt = ev.At
+	}
 	events := append([]LimitEvent(nil), t.events...)
 	t.mu.Unlock()
+	if !saveNeeded {
+		return
+	}
 
 	if err := saveLimitEvents(t.cfg.EventPath, events); err != nil {
 		t.mu.Lock()
@@ -225,4 +296,20 @@ func (t *Tracker) SetAccountQuota(realm, model, uid string, quota int64) (Policy
 		AccountOverrides: []AccountOverride{{UID: uid, Token: quota}},
 	}))
 	return t.Save(p)
+}
+
+// sameLimitEventKey 两条事件是否算「同一件事」：域 + 模型 + 来源 + 范围 + 账号。
+//
+// 池级事件（Scope=pool）不带 uid —— 同一波本地配额全满不该按账号拆成 N 条。
+func sameLimitEventKey(a, b LimitEvent) bool {
+	if !strings.EqualFold(a.Realm, b.Realm) || !strings.EqualFold(a.Model, b.Model) {
+		return false
+	}
+	if a.Source != b.Source || a.Scope != b.Scope {
+		return false
+	}
+	if a.Scope == LimitEventScopePool {
+		return true
+	}
+	return strings.EqualFold(a.UID, b.UID)
 }

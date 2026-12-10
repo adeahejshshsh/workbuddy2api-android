@@ -74,6 +74,7 @@ type Tracker struct {
 	lastErr     error
 	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
 	events      []LimitEvent         // 最近的真实限流事件（新→旧由 Events 排序）
+	lastEventAt time.Time            // 上次把事件账本落盘时的事件时刻（合并写入节流）
 
 	view      atomic.Pointer[View]
 	decisions atomic.Pointer[map[string]Decision]
