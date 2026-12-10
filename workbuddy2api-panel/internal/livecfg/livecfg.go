@@ -65,6 +65,10 @@ type Snapshot struct {
 	// ModelAliases 客户端名 → 真实模型名（键已归一化为小写 "realm:裸名"；
 	// 裸名配置同时登记 cn/global 两个域）。nil = 不映射。issue #30。
 	ModelAliases map[string]string
+	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
+	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
+	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
+	BareRealm string
 	// HiddenModels models.hidden 的归一化集合（键 "realm:裸名"）。面板「下游可见」
 	// 开关据此显示当前状态；nil = 不隐藏任何模型。
 	HiddenModels map[string]struct{}

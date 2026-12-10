@@ -1516,6 +1516,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel := resolveModel(peek.Model)
+	// bareFromClient 客户端原发名不带前缀：裸名域偏好（models.bare_realm，issue #320）
+	// 只对这类请求生效 —— 客户端明确点名 cn:/global: 的不改写（点名就是意图）。
+	bareFromClient := bareModel == peek.Model
 	// W2-07：日志专用副本（剥控制字符 + 长度上限）。客户端可控的 model 名直接进
 	// log.Printf 时，"\n" 能伪造日志行、几十 MB 的名字能刷爆日志；业务值
 	// （peek.Model/bareModel）保持原样，别名解析与出站重写都不受影响。
@@ -1571,6 +1574,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - **冷却记账**（applyErrorPolicy 的 6004 分支）→ bareModel（**限流的是原模型**！
 	//     若误记成等价模型，会把本来好好的等价模型也冷却掉，降级就白做了）
 	curModel := bareModel
+	// 裸名域偏好（issue #320）：客户端发的是裸名、别名也没接管时，按
+	// models.bare_realm 重选域。默认档（空/cn）原样返回 cn，行为零变化；
+	// 选出 global 时出站 body 剥前缀后上游只认裸名，不受影响。
+	if bareFromClient && aliasEcho == "" {
+		realm = h.bareRealmRoute(bareModel)
+	}
 	// poolQuotaPair 判定「这次降级是不是 4.1-flash → v4-flash 那条跨档线」。
 	// 这两档的额度是**独立**的：4.1-flash 全池被 6004 停住时，换号等它的窗口重置比
 	// 直接降到 v4-flash 更该先试 —— 后者是另一个付费档，一降就是真金白银。

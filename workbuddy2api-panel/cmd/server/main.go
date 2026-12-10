@@ -465,6 +465,7 @@ func main() {
 		AllowedModels:    nil,
 		AllowlistEnabled: false,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
+		BareRealm:        cfg.Models.BareRealm,
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
 		ModelFallback:          cfg.Pool.ModelFallback,
 		ThinkingEnabled:        cfg.Thinking.Enabled,
@@ -1042,6 +1043,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		// 配置 → 运行时降级表/别名表被清空」，直到进程重启才恢复。
 		ModelFallback: newCfg.Pool.ModelFallback,
 		ModelAliases:  livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
+		BareRealm:     newCfg.Models.BareRealm,
 		HiddenModels:  livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
 		ThinkingEnabled:        newCfg.Thinking.Enabled,
