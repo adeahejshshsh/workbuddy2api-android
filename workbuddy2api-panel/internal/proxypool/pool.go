@@ -241,6 +241,10 @@ type Manager struct {
 	tlsOver    TLSOverFunc // 经代理的 HTTPS 用它在隧道上握手（SetTLSOver）；nil = net/http 原生握手
 	closed     bool
 	wake       chan struct{}
+	// firstProbe 首轮 CheckAll 结束时关闭；probeStarted/probeDone 记它的起止（issue #340）。
+	firstProbe   chan struct{}
+	probeStarted bool
+	probeDone    bool
 	// Shared by periodic and manual probes, including concurrent HTTP handlers.
 	slots chan struct{}
 	// exit 每个节点的出口画像（ip / 国家 / 住宅或机房 / ISP），见 intel.go。
@@ -292,7 +296,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 		data:   disk{Nodes: []node{}, Bindings: map[string]Binding{}, Realms: map[string]Binding{}, Settings: DefaultSettings()},
 		health: map[string]health{}, generation: map[string]uint64{}, checking: map[string]bool{}, requested: map[string]bool{},
 		transports: map[string]*http.Transport{}, wake: make(chan struct{}, 1), slots: make(chan struct{}, 8),
-		exit: map[string]ExitInfo{},
+		exit: map[string]ExitInfo{}, firstProbe: make(chan struct{}),
 	}
 	if path != "" {
 		raw, err := safefile.Read(path, nil)
@@ -827,6 +831,16 @@ func (m *Manager) Configure(s Settings) error {
 		m.mu.Unlock()
 	}
 	return nil
+}
+
+// unprobedLocked 是否还有启用中的节点一次都没探过（重启头几秒全池都是这种）。
+func (m *Manager) unprobedLocked() bool {
+	for _, n := range m.data.Nodes {
+		if n.Enabled && m.health[n.ID].status == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {

@@ -254,6 +254,44 @@ func (m *Manager) Do(client *http.Client, req *http.Request, uid, realm string) 
 	return doVia(client, req, n, tr)
 }
 
+// route 选节点并拿传输层；首轮探测还没回来时先等这一轮再重选一次（issue #340）。
+//
+// 为什么在出口选这一层等：重启头几秒全池都是「未探测」，warm 有探测屏障（#317/#330），
+// billing 启动刷新和真实入站都没有，于是同一秒里刷 WARN、真请求 503。屏障放在唯一的
+// 选号口径上，以后新增的启动路径不用各自记得排队。
+func (m *Manager) route(ctx context.Context, uid, realm, poolKey string) (node, bool, *http.Transport, error) {
+	m.mu.Lock()
+	n, proxied, err := m.selectLocked(uid, realm)
+	wait := err != nil && m.probeStarted && !m.probeDone && m.unprobedLocked()
+	var tr *http.Transport
+	if err == nil && proxied {
+		tr, err = m.transportLocked(n)
+	}
+	m.mu.Unlock()
+	if !wait {
+		return n, proxied, tr, err
+	}
+	// 上限 10s（首轮探测预算 20s 的一半）：再久就不如把「还没探完」这个真实原因
+	// 直接回给客户端去重试。全池真死时这 10 秒也不白等——探完才知道。
+	t := time.NewTimer(firstProbeWait)
+	select {
+	case <-m.firstProbe:
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	t.Stop()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, proxied, err = m.selectLocked(uid, realm)
+	if err == nil && proxied {
+		tr, err = m.transportLocked(n)
+	}
+	return n, proxied, tr, err
+}
+
+// firstProbeWait 等首轮探测的上限。
+const firstProbeWait = 10 * time.Second
+
 // doVia 把一次请求塞进某个节点的传输层，并把传输层失败翻译成不带凭据的 *Error。
 //
 // 抽出来是因为出口选择有两种入口：Do 按 uid/realm 查绑定表（有关卡的常规出站），
@@ -414,6 +452,10 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 
 // CheckAll shares the global eight-probe bound with the periodic checker.
 func (m *Manager) CheckAll(ctx context.Context) {
+	m.mu.Lock()
+	m.probeStarted = true
+	m.mu.Unlock()
+	defer m.finishFirstProbe()
 	s := m.Snapshot()
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -437,6 +479,16 @@ func (m *Manager) CheckAll(ctx context.Context) {
 	}
 	close(jobs)
 	wg.Wait()
+}
+
+// finishFirstProbe 记首轮探测结束并唤醒在等的出站（只关一次）。
+func (m *Manager) finishFirstProbe() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.probeDone {
+		m.probeDone = true
+		close(m.firstProbe)
+	}
 }
 
 // Run is blocking and must finish before Close. Disabled-by-health nodes remain due.
