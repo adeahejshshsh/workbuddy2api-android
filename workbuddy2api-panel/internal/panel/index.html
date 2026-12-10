@@ -952,8 +952,15 @@ body.veil-open { overflow: hidden; }
   font-size: 12.5px; color: var(--ink-2); white-space: nowrap; cursor: pointer; }
 .ml-chk input { width: auto; height: auto; margin: 0; accent-color: var(--accent); }
 .ml-chk.on { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
-/* 表格列多：给一个下限，窄屏就横滑，不把列挤成竖排文字。 */
-#view-modellimits table.acc { min-width: 1120px; }
+/* 全局总闸：两段式胶囊，颜色只表达当前状态，不引入新的主色。 */
+.ml-mode { display: inline-flex; align-items: center; height: 28px; padding: 2px; gap: 2px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); }
+.ml-mode button { border: 0; background: transparent; border-radius: 999px; padding: 3px 9px;
+  font: 12px var(--sans); color: var(--ink-3); cursor: pointer; white-space: nowrap; }
+.ml-mode button.on { background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+.ml-mode button.on.observe { background: var(--warn-soft); color: var(--warn); }
+/* 表格列已从 12 列收到 10 列：保持一个下限，窄屏才横滑，不把列挤成竖排文字。 */
+#view-modellimits table.acc { min-width: 960px; }
 #view-modellimits table.acc tbody tr[data-key] { cursor: pointer; }
 #view-modellimits table.acc td .ml-nm { font: 12.5px var(--mono); }
 .ml-dim { color: var(--ink-3); }
@@ -989,9 +996,29 @@ body.veil-open { overflow: hidden; }
 .ml-f.wide { grid-column: 1 / -1; }
 .ml-f textarea { width: 100%; min-height: 62px; resize: vertical; padding: 7px 9px; border-radius: 6px;
   border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); font: 12px var(--mono); }
+.ml-f .hint { font-size: 10.5px; line-height: 1.45; color: var(--ink-3); }
+.ml-f.is-disabled > span:first-child, .ml-f.is-disabled .hint { opacity: .55; }
+.ml-inline { display: flex; align-items: center; gap: 6px; }
+.ml-inline input { flex: 1 1 auto; min-width: 0; }
+.ml-inline .ml-pct-x { flex: none; font-size: 11px; color: var(--ink-3); }
+.ml-inline .ml-pct { flex: none; width: 48px; text-align: right; padding-left: 4px; padding-right: 4px; }
+.ml-inline .ml-pct-suffix { flex: none; font-size: 11px; color: var(--ink-3); }
+.ml-inline .xs { flex: none; }
 /* 弹窗里的预览块：口径依据 + 推算链。 */
-.ml-pv { margin-top: 12px; border: 1px solid var(--line-soft); border-radius: 9px; padding: 10px 12px; background: var(--surface-2); }
+.ml-pv { margin-top: 12px; border: 1px solid var(--line-soft); border-radius: 9px; padding: 10px 12px; background: var(--surface); }
 .ml-pv-hd { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-2); }
+.ml-pv-box { margin-top: 8px; padding: 9px 11px; border-radius: 7px; background: #f4f7ff; border: 1px solid #e3e9f7; }
+.ml-pv-line { font-size: 12px; line-height: 1.65; color: var(--ink-2); }
+.ml-pv-line + .ml-pv-line { margin-top: 4px; }
+.ml-pv-line b { font-weight: 600; color: var(--ink); }
+.ml-pv-list { margin: 8px 0 0; padding-left: 18px; }
+.ml-pv-list li { font-size: 11.5px; color: var(--ink-3); line-height: 1.65; }
+.ml-pv-list li b { color: var(--ink-2); }
+.ml-pv-b { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-soft); }
+.ml-pv-k { font-size: 11px; color: var(--ink-3); }
+.ml-pv-v { margin-top: 3px; font-size: 12px; color: var(--ink-2); line-height: 1.5; }
+.ml-pv-v b { font: 600 12px var(--mono); color: var(--ink); }
+.ml-pv-det { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; font-size: 10.5px; color: var(--ink-3); }
 .ml-pv-kv { margin-top: 7px; font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .ml-pv ul { margin: 7px 0 0; padding-left: 18px; }
 .ml-pv li { font-size: 11.5px; color: var(--ink-3); line-height: 1.6; }
@@ -999,6 +1026,8 @@ body.veil-open { overflow: hidden; }
 /* 状态列里的补充信息：窗口边界与建议重试——压在标签下面的小字，不抢主列的视线。 */
 .ml-sub { margin-top: 3px; font-size: 11px; color: var(--ink-3); white-space: nowrap; }
 .ml-sub.warn { color: var(--warn); }
+.ml-avail { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.ml-avail b { font: 600 13px var(--mono); color: var(--ink); }
 /* 上游给的限流原因原文：可能很长，允许折行并限宽。 */
 .ml-why { margin-top: 3px; font-size: 11px; color: var(--ink-2); line-height: 1.45; max-width: 260px; }
 @media (max-width: 760px) {
@@ -1488,12 +1517,22 @@ body.veil-open { overflow: hidden; }
     <section class="view" id="view-modellimits" hidden>
       <div class="box">
         <div class="fbar">
+          <span class="flab">全局</span>
+          <div class="ml-mode" id="mrlMode" role="group" aria-label="全局限流模式">
+            <button type="button" data-mode="on">生效</button>
+            <button type="button" data-mode="observe">仅观察</button>
+          </div>
           <span class="flab">预设</span>
           <select id="mrlPreset" aria-label="限流预设"></select>
           <span class="flab">域</span>
           <select id="mrlRealm" aria-label="按域筛选"></select>
+          <span class="flab">限流后</span>
+          <select id="mrlOrder" aria-label="模型限流后的默认处理顺序">
+            <option value="account_first">先换号（默认）</option>
+            <option value="model_first">先换模型</option>
+          </select>
           <input id="mrlQ" type="search" placeholder="搜索模型 / 域名" aria-label="搜索模型">
-          <label class="ml-chk" id="mrlTightLbl"><input type="checkbox" id="mrlTight">仅看吃紧</label>
+          <label class="ml-chk" id="mrlTightLbl"><input type="checkbox" id="mrlTight">仅看受限</label>
           <label class="ml-chk" id="mrlManualLbl"><input type="checkbox" id="mrlManual">仅看手动</label>
           <span class="grow"></span>
           <button class="xs primary" id="btnMrlNew">新增限流</button>
@@ -1506,16 +1545,16 @@ body.veil-open { overflow: hidden; }
       <div class="ml-sum" id="mrlSummary"></div>
       <div class="box">
         <header>
-          <h3>模型限流映射 <span class="hint">点一行展开账号明细 · 点「设限」改配额与降级链</span></h3>
+          <h3>模型限流映射 <span class="hint">点一行展开账号明细 · 点「设限」改额度与兜底</span></h3>
           <span class="grow"></span>
           <span class="note" id="mrlTblNote"></span>
         </header>
         <div class="tbl-wrap">
           <table class="acc">
             <thead><tr>
-              <th>域</th><th>模型</th><th class="num">倍率</th><th>口径</th><th class="num">窗口</th>
-              <th class="num">单账号配额</th><th>池级配额</th><th class="num">剩余 token</th>
-              <th class="num">账号</th><th>状态</th><th>降级链</th><th class="c-acts">操作</th>
+              <th>域</th><th>模型</th><th class="num">倍率</th><th>限流模式</th><th class="num">窗口</th>
+              <th class="num">单账号配额</th><th>池级配额</th>
+              <th>可用账号</th><th>全满后兜底</th><th class="c-acts">操作</th>
             </tr></thead>
             <tbody id="mrlBody"></tbody>
           </table>
@@ -2051,29 +2090,43 @@ body.veil-open { overflow: hidden; }
     </header>
     <div class="body">
       <div class="ml-form">
-        <label class="ml-f"><span>域</span><select id="mrlDlgRealm" aria-label="域"></select></label>
-        <label class="ml-f"><span>模型（留空 = 该域全部模型）</span><input id="mrlDlgModel" placeholder="例如 deepseek-v4.1-flash" maxlength="80"></label>
-        <label class="ml-f"><span>口径</span><select id="mrlDlgSource" aria-label="口径">
-          <option value="follow">跟随上游（只观测，不本地拦）</option>
-          <option value="manual">手动（本地拦 / 改道）</option>
-        </select></label>
-        <label class="ml-f"><span>命中动作</span><select id="mrlDlgOnHit" aria-label="命中动作">
-          <option value="degrade">降级改道</option>
-          <option value="hold">保持（不增发）</option>
-          <option value="passthrough">放行</option>
-        </select></label>
-        <label class="ml-f"><span>降级链模式</span><select id="mrlDlgChainMode" aria-label="降级链模式">
-          <option value="off">不降级</option>
+        <label class="ml-f"><span>适用区域</span><select id="mrlDlgRealm" aria-label="适用区域"></select></label>
+        <label class="ml-f"><span>适用模型（留空 = 该区域全部模型）</span><input id="mrlDlgModel" placeholder="例如 deepseek-v4.1-flash" maxlength="80"></label>
+        <label class="ml-f"><span>本地限流模式</span><select id="mrlDlgSource" aria-label="本地限流模式">
+          <option value="follow">跟随上游，只观察</option>
+          <option value="manual">本地主动限流（单号达到上限后提前跳过）</option>
+        </select><span class="hint" id="mrlDlgSourceHint">启用后，超额号在选号前被跳过；所有号都满了，再执行右侧「当所有账号都不可用时」的动作。</span></label>
+        <label class="ml-f"><span>这个模型的所有账号都不可用时</span><select id="mrlDlgOnHit" aria-label="这个模型的所有账号都不可用时的动作">
+          <option value="degrade">自动换备用模型</option>
+          <option value="hold">直接返回 429</option>
+          <option value="passthrough">放行，不处理</option>
+        </select><span class="hint">本地额度用完，或上游模型限流且无号可换时执行。</span></label>
+        <label class="ml-f" id="mrlDlgChainModeField"><span>备用模型来源（自定义顺序为空时）</span><select id="mrlDlgChainMode" aria-label="备用模型来源">
           <option value="fallback">用路由表兜底</option>
-          <option value="zero">优先零倍率</option>
-          <option value="auto">自动（零倍率 + 一个付费兜底）</option>
-        </select></label>
-        <label class="ml-f"><span>窗口（秒）</span><input id="mrlDlgWindow" inputmode="numeric" placeholder="86400"></label>
-        <label class="ml-f"><span>单账号 token 配额（0 = 沿用推算）</span><input id="mrlDlgTok" inputmode="numeric" placeholder="0"></label>
-        <label class="ml-f"><span>单账号积分（0 = 不限）</span><input id="mrlDlgCreditAcc" inputmode="numeric" placeholder="0"></label>
-        <label class="ml-f"><span>池级积分（0 = 不限）</span><input id="mrlDlgCreditPool" inputmode="numeric" placeholder="0"></label>
-        <label class="ml-f"><span>备注</span><input id="mrlDlgNote" placeholder="为什么这么设" maxlength="120"></label>
-        <label class="ml-f wide"><span>手动链（逗号或换行分隔，留空 = 用自动链）</span><textarea id="mrlDlgChain" spellcheck="false"></textarea></label>
+          <option value="zero">优先免费模型</option>
+          <option value="auto">自动挑选（免费优先 + 一个付费兜底）</option>
+        </select><span class="hint" id="mrlDlgChainModeHint">只在「自动换备用模型」时生效；自定义备用模型顺序优先。</span></label>
+        <label class="ml-f"><span>单号遇到上游 6004 后怎么切</span><select id="mrlDlgOrder" aria-label="单号遇到上游 6004 后的切换顺序">
+          <option value="">跟随全局</option>
+          <option value="account_first">先换号（保持模型）</option>
+          <option value="model_first" id="mrlDlgOrderModelFirst">先换模型（保持账号）</option>
+        </select><span class="hint" id="mrlDlgOrderHint">仅上游 6004 生效；本地配额到顶直接跳过该号。</span></label>
+        <label class="ml-f"><span>统计周期（秒）</span><input id="mrlDlgWindow" inputmode="numeric" placeholder="86400"><span class="hint">86400 = 24 小时；额度按这个周期滚动计算。</span></label>
+        <label class="ml-f"><span>单账号配额（token）</span>
+          <div class="ml-inline">
+            <input id="mrlDlgTok" inputmode="numeric" placeholder="留空 / 0 = 按上游推算">
+            <span class="ml-pct-x">×</span>
+            <input id="mrlDlgTokPct" class="ml-pct" type="number" min="0" max="100" value="0" placeholder="比例" aria-label="按上游额度跟随的百分比">
+            <span class="ml-pct-suffix">%</span>
+            <button type="button" class="xs" id="mrlDlgTok90" title="按当前填的比例算成一个固定 token 数，之后不再跟随">填成固定值</button>
+          </div>
+          <span class="hint">0 = 按上游推算：国内 200M / 国际 100M。比例填 1-100 = 按上游额度动态跟随（仅单账号配额为 0 时生效）；比例为 0 = 不跟随。</span>
+        </label>
+        <label class="ml-f"><span>单账号配额（积分）</span><input id="mrlDlgCreditAcc" inputmode="numeric" placeholder="0 = 不限"><span class="hint">0 = 不限。</span></label>
+        <label class="ml-f"><span>本模型号池总配额（积分）</span><input id="mrlDlgCreditPool" inputmode="numeric" placeholder="0 = 不限"><span class="hint">0 = 不限。</span></label>
+        <label class="ml-f"><span>备注</span><input id="mrlDlgNote" placeholder="选填，例如：给主力模型留余量" maxlength="120"><span class="hint">只给自己看，不影响计算。</span></label>
+        <label class="ml-f wide" id="mrlDlgChainField"><span>自定义备用模型顺序（可选，填了优先）</span><textarea id="mrlDlgChain" spellcheck="false" placeholder="例如：deepseek-v4-flash, hy4flash-free"></textarea><span class="hint" id="mrlDlgChainHint">逗号或换行分隔；留空就按上面的「备用模型来源」自动匹配。</span></label>
+        <label class="ml-f wide"><span>单号独立配额</span><textarea id="mrlDlgAccOverrides" spellcheck="false" placeholder="留空 = 每个账号各自按单账号配额计算；需要单独改某个号时每行写 uid=token，如u10249757=190000000"></textarea><span class="hint">每行 uid=token；默认留空，表示每个号都各自按上面的单号配额计算，不是所有号共用一份。</span></label>
       </div>
       <div class="ml-pv" id="mrlPreview"><div class="hint">点「预览」看这套设置会算成什么配额、走哪条链。</div></div>
     </div>
