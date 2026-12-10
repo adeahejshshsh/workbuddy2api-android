@@ -124,7 +124,9 @@ if (s < 0 || e < 0) throw new Error('quotascan block not found');
 const els = {};
 const el = k => (els[k] = els[k] || { textContent: '', value: '', innerHTML: '', disabled: false });
 const stubs = {
-  overviewData: { accounts: [] }, $: el, esc: x => String(x == null ? '' : x), ago: () => '刚刚', setTimeout: () => 0, clearTimeout: () => {} };
+  overviewData: { accounts: [] }, $: el, esc: x => String(x == null ? '' : x), ago: () => '刚刚', setTimeout: () => 0, clearTimeout: () => {},
+  // 额度扫描行现在走 remarkName（有备注时显示「备注 + 原标识」）：沙箱里原样返回 html。
+  remarkName: (uid, html) => 'RM[' + uid + ']' + html };
 vm.createContext(stubs);
 vm.runInContext(src.slice(s, e) + '\nthis.render = renderQuotaScan;', stubs);
 const row = (uid, result, kind) => ({ uid, model: 'deepseek-v4.1-flash', realm: 'cn',
@@ -151,6 +153,12 @@ process.stdout.write(JSON.stringify(out));`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("bad json: %v\n%s", err, out)
+	}
+
+	// 额度扫描行的账号单元格必须经过 remarkName（有备注时显示「备注 + 原标识」，
+	// 而不是一串裸 uid）—— 否则填了备注在扫描表里看不到，等于白填。
+	if !strings.Contains(got.Body, "RM[ok1]") || !strings.Contains(got.Body, "RM[full1]") {
+		t.Fatalf("额度扫描行未经 remarkName 渲染: %s", got.Body)
 	}
 	// 统计卡：可用 1 / 已满 1（读错字段时是 0 / 0）。
 	if !strings.Contains(got.Stats, "可用</span><b>1</b>") {
