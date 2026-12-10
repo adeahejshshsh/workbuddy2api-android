@@ -42,6 +42,22 @@ type chainRow struct {
 	source string
 }
 
+// accountQuotaState 是请求路径要用的账号级配额投影（零锁读取）。
+type accountQuotaState struct {
+	order    string
+	enforce  bool
+	excluded map[string]bool
+	// resetAt 是该账号该模型最近一次上游 6004 的重置时刻。到点后即使快照里
+	// 还留着旧用量，也不再把该号当作“本地配额已满”；下一次 Refresh 会用
+	// UsageSince 重新起算。
+	resetAt map[string]time.Time
+	// resetApplied 表示最近一次 Build 已经按 resetAt 之后的用量重算过该号；
+	// 此时即使 resetAt 已过，也必须尊重 Build 得出的“新用量是否又超了”。
+	resetApplied map[string]bool
+	routable     int
+	row          Row
+}
+
 // Tracker 是策略 + 快照 + 判定的持有者。
 //
 // 请求路径上每一次 Decide 都必须是零锁的：选号前已经在做几十件事，
@@ -51,13 +67,15 @@ type chainRow struct {
 type Tracker struct {
 	cfg TrackerConfig
 
-	mu      sync.Mutex
-	policy  Policy
-	lastErr error
+	mu          sync.Mutex
+	policy      Policy
+	lastErr     error
+	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
 
 	view      atomic.Pointer[View]
 	decisions atomic.Pointer[map[string]Decision]
 	chains    atomic.Pointer[map[string]chainRow]
+	quota     atomic.Pointer[map[string]accountQuotaState]
 }
 
 // NewTracker 读取策略文件并算出首份快照。nil 安全：路径为空也能用。
@@ -81,6 +99,23 @@ func (t *Tracker) logf(format string, args ...any) {
 		return
 	}
 	t.cfg.Logf(format, args...)
+}
+
+// RecordQuotaReset 记录该账号该模型最近一次上游 6004 的重置时刻。
+//
+// 本地额度账本是独立的 24h 滑动窗口；6004 如果只冷却 10 分钟 / 2 小时，
+// 冷却结束时旧用量仍在窗口里，会把已经恢复的号继续挡住。记录 resetAt 后，
+// Build 在到点后从该时刻重新起算用量，冷却结束即可重新参与选号。
+func (t *Tracker) RecordQuotaReset(realm, uid, model string, at time.Time) {
+	if t == nil || at.IsZero() {
+		return
+	}
+	t.mu.Lock()
+	if t.quotaResets == nil {
+		t.quotaResets = map[string]time.Time{}
+	}
+	t.quotaResets[usageKey(realm, uid, model)] = at
+	t.mu.Unlock()
 }
 
 // Start 起后台刷新循环。ctx 取消即退出（随进程关闭一起走）。
@@ -109,21 +144,65 @@ func (t *Tracker) Refresh() {
 	}
 	t.mu.Lock()
 	p := clonePolicy(t.policy)
+	resets := make(map[string]time.Time, len(t.quotaResets))
+	for k, v := range t.quotaResets {
+		resets[k] = v
+	}
 	t.mu.Unlock()
 
-	v := Build(p, t.cfg.Deps)
+	deps := t.cfg.Deps
+	if len(resets) > 0 {
+		deps.QuotaResetAt = func(realm, uid, model string) time.Time {
+			return resets[usageKey(realm, uid, model)]
+		}
+	}
+	v := Build(p, deps)
 	decisions := make(map[string]Decision, len(v.Rows))
 	chains := make(map[string]chainRow, len(v.Rows))
+	quotas := make(map[string]accountQuotaState, len(v.Rows))
 	for _, row := range v.Rows {
 		key := decideKey(row.Realm, row.Model)
-		d := DecisionOf(row)
+		d := Decision{}
+		if !p.OnlyObserve {
+			d = DecisionOf(row)
+		}
 		d.Realm, d.Model = row.Realm, row.Model
 		decisions[key] = d
 		chains[key] = chainRow{steps: row.Chain, source: row.ChainSource}
+		st := accountQuotaState{
+			order:        row.LimitOrder,
+			enforce:      !p.OnlyObserve && row.Source == SourceManual && row.OnHit != OnHitPassthrough,
+			row:          row,
+			excluded:     map[string]bool{},
+			resetAt:      map[string]time.Time{},
+			resetApplied: map[string]bool{},
+		}
+		if st.order == "" {
+			st.order = OrderAccountFirst
+		}
+		for _, a := range row.Accounts {
+			if !a.Routable {
+				continue
+			}
+			st.routable++
+			if deps.QuotaResetAt != nil {
+				if resetAt := deps.QuotaResetAt(row.Realm, a.UID, row.Model); !resetAt.IsZero() {
+					st.resetAt[a.UID] = resetAt
+					if !time.Now().Before(resetAt) && deps.UsageSince != nil {
+						st.resetApplied[a.UID] = true
+					}
+				}
+			}
+			if a.QuotaTokens > 0 && a.Tokens >= a.QuotaTokens {
+				st.excluded[a.UID] = true
+			}
+		}
+		quotas[key] = st
 	}
 	t.view.Store(&v)
 	t.decisions.Store(&decisions)
 	t.chains.Store(&chains)
+	t.quota.Store(&quotas)
 }
 
 // View 返回最近一次快照（只读；调用方不得修改其中的切片）。
@@ -209,6 +288,48 @@ func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	return t.Save(p)
 }
 
+// SetLimitOrder 只改某层的 6004 处理顺序，不碰该层其它字段。
+// order 为空表示「继承上一层」；默认层为空时归一化为 account_first。
+func (t *Tracker) SetLimitOrder(realm, model, order string) (Policy, error) {
+	if t == nil {
+		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
+	}
+	order = strings.ToLower(strings.TrimSpace(order))
+	if order != "" && order != OrderAccountFirst && order != OrderModelFirst {
+		return t.Policy(), fmt.Errorf("未知 6004 处理顺序 %q", order)
+	}
+	p := t.Policy()
+	if strings.TrimSpace(realm) == "" && strings.TrimSpace(model) == "" {
+		p.Default.LimitOrder = order
+		if p.Default.LimitOrder == "" {
+			p.Default.LimitOrder = OrderAccountFirst
+		}
+		return t.Save(p)
+	}
+	want := NormalizeOverride(ModelLimit{Realm: realm, Model: model, LimitOrder: order})
+	for i := range p.Overrides {
+		if sameScope(p.Overrides[i], want) {
+			p.Overrides[i].LimitOrder = order
+			return t.Save(p)
+		}
+	}
+	if order == "" {
+		return p, nil
+	}
+	p.Overrides = append(p.Overrides, want)
+	return t.Save(p)
+}
+
+// SetOnlyObserve 切换全局总闸：true = 只观察（本地不拦/不改道），false = 手动策略生效。
+func (t *Tracker) SetOnlyObserve(observe bool) (Policy, error) {
+	if t == nil {
+		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
+	}
+	p := t.Policy()
+	p.OnlyObserve = observe
+	return t.Save(p)
+}
+
 // Delete 删除一条覆盖项（按域+模型匹配，忽略大小写）。
 func (t *Tracker) Delete(realm, model string) (Policy, error) {
 	if t == nil {
@@ -261,6 +382,130 @@ func (t *Tracker) Decide(realm, model string) Decision {
 		return d
 	}
 	return Decision{}
+}
+
+// quotaResetPassed 报告该账号该模型的 6004 重置时刻是否已到。到点后旧用量
+// 不再算作“本地已满”；即使快照还没刷新，也先按可用处理，避免冷却结束后
+// 还被缓存里的旧用量多挡一个 Refresh 周期。
+func quotaResetPassed(st accountQuotaState, uid string, now time.Time) bool {
+	if st.resetApplied[uid] {
+		return false
+	}
+	at, ok := st.resetAt[uid]
+	return ok && !at.IsZero() && !now.Before(at)
+}
+
+// ExcludedAccounts 返回该 (域, 模型) 本地配额已到线、选号前应跳过的账号。
+// 只投影 token 配额；调用方应只在 manual（生效）行上使用。
+func (t *Tracker) ExcludedAccounts(realm, model string) map[string]bool {
+	if t == nil {
+		return nil
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return nil
+	}
+	st, ok := (*tbl)[decideKey(realm, model)]
+	if !ok || !st.enforce || len(st.excluded) == 0 {
+		return nil
+	}
+	now := time.Now()
+	out := make(map[string]bool, len(st.excluded))
+	for uid := range st.excluded {
+		if quotaResetPassed(st, uid, now) {
+			continue
+		}
+		out[uid] = true
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// AccountQuotaExceeded 报告某账号在该模型上是否已达到本地 token 配额。
+func (t *Tracker) AccountQuotaExceeded(realm, model, uid string) bool {
+	if t == nil {
+		return false
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return false
+	}
+	st, ok := (*tbl)[decideKey(realm, model)]
+	if !ok || !st.enforce || !st.excluded[uid] {
+		return false
+	}
+	return !quotaResetPassed(st, uid, time.Now())
+}
+
+// RoutableAccounts 返回该 (域, 模型) 当前可路由的账号数；未知模型返回 0。
+// 供请求路径决定“先换号”最多试几个号：0 配额的自动预算用它，避免把大池子
+// 的换号预算写死成一个与池规模无关的常数。
+func (t *Tracker) RoutableAccounts(realm, model string) int {
+	if t == nil {
+		return 0
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return 0
+	}
+	st, ok := (*tbl)[decideKey(realm, model)]
+	if !ok {
+		return 0
+	}
+	return st.routable
+}
+
+// LocalQuotaExhausted 报告该 (域, 模型) 是否所有可路由账号都已到本地 token 配额。
+func (t *Tracker) LocalQuotaExhausted(realm, model string) bool {
+	if t == nil {
+		return false
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return false
+	}
+	st, ok := (*tbl)[decideKey(realm, model)]
+	if !ok || !st.enforce || st.routable <= 0 {
+		return false
+	}
+	now := time.Now()
+	active := 0
+	for uid := range st.excluded {
+		if !quotaResetPassed(st, uid, now) {
+			active++
+		}
+	}
+	return active >= st.routable
+}
+
+// LimitOrder 返回该 (域, 模型) 生效的 6004 处理顺序；未知模型按 account_first。
+func (t *Tracker) LimitOrder(realm, model string) string {
+	if t == nil {
+		return OrderAccountFirst
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return OrderAccountFirst
+	}
+	if st, ok := (*tbl)[decideKey(realm, model)]; ok && st.order != "" {
+		return st.order
+	}
+	return OrderAccountFirst
+}
+
+// RowOf 返回该 (域, 模型) 的最近快照行；不存在时 ok=false。
+func (t *Tracker) RowOf(realm, model string) (Row, bool) {
+	if t == nil {
+		return Row{}, false
+	}
+	tbl := t.quota.Load()
+	if tbl == nil {
+		return Row{}, false
+	}
+	st, ok := (*tbl)[decideKey(realm, model)]
+	return st.row, ok
 }
 
 // NextChainTarget 给上游 6004 用：返回链上第一个还没试过的模型（空 = 没有下一级）。
@@ -332,11 +577,17 @@ func clonePolicy(p Policy) Policy {
 			if len(o.Chain) > 0 {
 				o.Chain = append([]string(nil), o.Chain...)
 			}
+			if len(o.AccountOverrides) > 0 {
+				o.AccountOverrides = append([]AccountOverride(nil), o.AccountOverrides...)
+			}
 			out.Overrides[i] = o
 		}
 	}
 	if len(p.Default.Chain) > 0 {
 		out.Default.Chain = append([]string(nil), p.Default.Chain...)
+	}
+	if len(p.Default.AccountOverrides) > 0 {
+		out.Default.AccountOverrides = append([]AccountOverride(nil), p.Default.AccountOverrides...)
 	}
 	return out
 }
