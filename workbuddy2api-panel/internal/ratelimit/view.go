@@ -10,13 +10,14 @@ import (
 
 // UsageRow 是注入的「窗口内某账号在某模型上的消耗」。
 type UsageRow struct {
-	Realm    string
-	UID      string
-	Model    string
-	Tokens   int64
-	Requests int64
-	Errors   int64
-	Credits  float64
+	Realm         string
+	UID           string
+	Model         string
+	Tokens        int64
+	Requests      int64
+	Errors        int64
+	Credits       float64
+	CreditSamples int64
 	// FirstAt 是窗口内最早一笔消耗的时间（整点桶的起点，近似值）。
 	//
 	// 上游的滚动窗口从「该号该模型第一次请求」起算，不是自然日重置；拿到这个时刻
@@ -134,13 +135,14 @@ type AccountRow struct {
 	UID      string `json:"uid"`
 	Nickname string `json:"nickname,omitempty"`
 	// Routable=false 的账号不参与池级额度累加：禁用/暂停号那份额度用不上。
-	Routable bool    `json:"routable"`
-	Cooling  bool    `json:"cooling,omitempty"`
-	Disabled bool    `json:"disabled,omitempty"`
-	Paused   bool    `json:"paused,omitempty"`
-	Tokens   int64   `json:"tokens"`
-	Credits  float64 `json:"credits"`
-	Requests int64   `json:"requests"`
+	Routable      bool    `json:"routable"`
+	Cooling       bool    `json:"cooling,omitempty"`
+	Disabled      bool    `json:"disabled,omitempty"`
+	Paused        bool    `json:"paused,omitempty"`
+	Tokens        int64   `json:"tokens"`
+	Credits       float64 `json:"credits"`
+	CreditSamples int64   `json:"credit_samples,omitempty"`
+	Requests      int64   `json:"requests"`
 	// CreditsLeft 是账号剩余积分（钱还在账上，与「额度用掉多少」是两个维度）。
 	CreditsLeft     float64 `json:"credits_left"`
 	QuotaTokens     int64   `json:"quota_tokens"`
@@ -149,6 +151,12 @@ type AccountRow struct {
 	// Limited 表示该账号此刻在这个模型上已经不接单了（额度耗尽或上游冷却）。
 	Limited   bool   `json:"limited"`
 	LimitKind string `json:"limit_kind,omitempty"`
+	// LimitSource 是账号行展示用的来源标签：upstream_6004 / upstream_429 /
+	// local_tokens。上游与本地同时命中时以上游为准，LocalLimited 仍保留，页面
+	// 可以显示「上游 6004 + 本地到线」而不是二选一。
+	LimitSource     string `json:"limit_source,omitempty"`
+	UpstreamLimited bool   `json:"upstream_limited,omitempty"`
+	LocalLimited    bool   `json:"local_limited,omitempty"`
 	// Reason 是上游给的限流原因（仅上游冷却时有值）。
 	Reason  string `json:"reason,omitempty"`
 	Until   string `json:"until,omitempty"`
@@ -178,9 +186,13 @@ type Row struct {
 	Pool     PoolUsage    `json:"pool"`
 	Accounts []AccountRow `json:"accounts"`
 
-	LimitState       string `json:"limit_state"`
-	LimitedAccounts  int    `json:"limited_accounts"`
-	RoutableAccounts int    `json:"routable_accounts"`
+	LimitState      string `json:"limit_state"`
+	LimitedAccounts int    `json:"limited_accounts"`
+	// UpstreamLimitedAccounts / LocalLimitedAccounts 把「吃紧」拆成来源计数：
+	// 顶部「2 满」不再让人误以为两个号都撞到了本地 200M。
+	UpstreamLimitedAccounts int `json:"upstream_limited_accounts,omitempty"`
+	LocalLimitedAccounts    int `json:"local_limited_accounts,omitempty"`
+	RoutableAccounts        int `json:"routable_accounts"`
 	// QuotaResetAt 是池内最早有额度滚出窗口的时刻（近似值，见 AccountRow.QuotaResetAt）。
 	QuotaResetAt string `json:"quota_reset_at,omitempty"`
 	// RetryAfterSec 是给客户端的建议重试秒数（只在已吃紧时给出）。
@@ -245,6 +257,7 @@ func Build(p Policy, d Deps) View {
 				cur.Requests += row.Requests
 				cur.Errors += row.Errors
 				cur.Credits += row.Credits
+				cur.CreditSamples += row.CreditSamples
 				if !row.FirstAt.IsZero() && (cur.FirstAt.IsZero() || row.FirstAt.Before(cur.FirstAt)) {
 					cur.FirstAt = row.FirstAt
 				}
@@ -272,6 +285,7 @@ func Build(p Policy, d Deps) View {
 				cur.Requests += row.Requests
 				cur.Errors += row.Errors
 				cur.Credits += row.Credits
+				cur.CreditSamples += row.CreditSamples
 				if !row.FirstAt.IsZero() && (cur.FirstAt.IsZero() || row.FirstAt.Before(cur.FirstAt)) {
 					cur.FirstAt = row.FirstAt
 				}
@@ -363,7 +377,8 @@ func Build(p Policy, d Deps) View {
 				}
 				ar := AccountRow{
 					UID: a.UID, Nickname: a.Nickname, Cooling: a.Cooling, Disabled: a.Disabled, Paused: a.Paused,
-					Tokens: u.Tokens, Credits: u.Credits, Requests: u.Requests, CreditsLeft: a.Credits,
+					Tokens: u.Tokens, Credits: u.Credits, CreditSamples: u.CreditSamples,
+					Requests: u.Requests, CreditsLeft: a.Credits,
 					QuotaTokens: accQuota,
 				}
 				ar.Routable = !a.Disabled && !a.Paused
@@ -374,10 +389,12 @@ func Build(p Policy, d Deps) View {
 				ar.Pct = pct(float64(u.Tokens), float64(accQuota))
 				if rl, ok := accountRateLimit(a.RateLimited, model, now); ok {
 					ar.Limited = true
+					ar.UpstreamLimited = true
 					ar.LimitKind = "upstream"
 					if rl.Kind != "" {
 						ar.LimitKind = rl.Kind
 					}
+					ar.LimitSource = upstreamLimitSource(rl.Kind, rl.Reason)
 					ar.Reason = rl.Reason
 					if !rl.Until.IsZero() {
 						ar.Until = rl.Until.UTC().Format(time.RFC3339)
@@ -388,8 +405,10 @@ func Build(p Policy, d Deps) View {
 				}
 				if accQuota > 0 && u.Tokens >= accQuota {
 					ar.Limited = true
-					if ar.LimitKind == "" {
+					ar.LocalLimited = true
+					if !ar.UpstreamLimited {
 						ar.LimitKind = "tokens"
+						ar.LimitSource = "local_tokens"
 					}
 				}
 				// 窗口边界：该号该模型在窗口内最早一笔消耗 + 窗口长度。
@@ -403,6 +422,12 @@ func Build(p Policy, d Deps) View {
 				}
 				if ar.Limited {
 					row.LimitedAccounts++
+					if ar.UpstreamLimited {
+						row.UpstreamLimitedAccounts++
+					}
+					if ar.LocalLimited {
+						row.LocalLimitedAccounts++
+					}
 					if ar.Routable {
 						limitedRoutable++
 					}
@@ -919,6 +944,17 @@ func accountRateLimit(limits []RateLimit, model string, now time.Time) (RateLimi
 		return rl, true
 	}
 	return RateLimit{}, false
+}
+
+// upstreamLimitSource 把池台账里的 Kind/Reason 归成页面能直接显示的两类：
+// 6004（模型用量额度）与其它 429/软限流。Kind 可能是 "6004" 也可能是
+// "rate_limit"；两者都要看 Reason 原文，避免只凭 Kind 把 6004 误标成普通 429。
+func upstreamLimitSource(kind, reason string) string {
+	all := strings.ToLower(strings.TrimSpace(kind + " " + reason))
+	if strings.Contains(all, "6004") {
+		return "upstream_6004"
+	}
+	return "upstream_429"
 }
 
 func pct(used, quota float64) float64 {

@@ -2377,6 +2377,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// （那是「账号不可用」，客户端会按服务端故障重试）。
 			if tr := h.cfg.ModelLimits; tr != nil && tr.LocalQuotaExhausted(realm, curModel) {
 				row, _ := tr.RowOf(realm, curModel)
+				resetAt, _ := time.Parse(time.RFC3339, row.QuotaResetAt)
+				tr.RecordLimitEvent(ratelimit.LimitEvent{
+					At: time.Now(), Realm: realm, Model: curModel, Source: "local_quota",
+					Tokens: row.Pool.UsedTokens, Credits: row.Pool.UsedCredits,
+					Requests: row.Usage.Requests, ResetAt: resetAt,
+					Reason: "all accounts reached the local token quota",
+				})
 				if row.RetryAfterSec > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(row.RetryAfterSec))
 				}
@@ -2592,6 +2599,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 先按本轮模型罚账号/记冷却。两种策略都要做：A 在 M 上 6004，至少 M 对 A
 				// 进入冷却；后续无论换号还是换模型都不能再选回 A@M。
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), curModel, uerr)
+				// 记一条真实限流事件：面板要能区分「上游收紧」与「我们自己挡的」。
+				if mtr := h.cfg.ModelLimits; mtr != nil {
+					snap := mtr.UsageSnapshot(realm, acct.UID, curModel)
+					resetAt := time.Time{}
+					if at, ok := upstream.ParseRateReset(string(respBody)); ok {
+						resetAt = at
+					}
+					mtr.RecordLimitEvent(ratelimit.LimitEvent{
+						At: time.Now(), Realm: realm, UID: acct.UID, Model: curModel,
+						Source: "upstream_6004", Tokens: snap.Tokens, Credits: snap.Credits,
+						CreditSamples: snap.CreditSamples, Requests: snap.Requests,
+						UpstreamCode: 6004, ResetAt: resetAt, Reason: string(respBody),
+					})
+				}
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 
 				if limitOrder == ratelimit.OrderModelFirst {
