@@ -1058,6 +1058,10 @@ type Client struct {
 	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
 	ChatHTTP *http.Client
 
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	// nil 或关闭时回落 HTTP/ChatHTTP 自带的基座 Transport。
+	connPools *credPools
+
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
 	// ModelHeaderTimeout 按模型覆盖 HeaderTimeout（键为裸模型名，可带 realm: 前缀）。
@@ -1209,8 +1213,9 @@ type Client struct {
 func New() *Client {
 	tr := newTransport()
 	c := &Client{
-		HTTP:     &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP: &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		HTTP:      &http.Client{Timeout: 120 * time.Second, Transport: tr},
+		ChatHTTP:  &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		connPools: newCredPools(tr),                        // 按账号凭据隔离的出站连接池（见 connpool.go）
 		// TLS 指纹默认复刻官方 Node/OpenSSL（JA3/JA4 双对齐）。热切换走
 		// SetTLSFingerprint（config 保存时调用），它重建 transport 的 dialTLS。
 		TLSFingerprint: TLSFingerprintNode,

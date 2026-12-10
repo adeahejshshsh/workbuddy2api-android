@@ -109,7 +109,7 @@ func (m *Manager) DoPinned(client *http.Client, req *http.Request, id string) (*
 		}
 		if !found {
 			err = &Error{ProxyID: id, Reason: "proxy not found", cause: ErrNotFound}
-		} else if tr, err = m.transportLocked(n); err != nil {
+		} else if tr, err = m.transportLocked(n, ""); err != nil {
 			err = &Error{ProxyID: id, Reason: "proxy transport unavailable", cause: err}
 		}
 	}

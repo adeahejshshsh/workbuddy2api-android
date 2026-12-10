@@ -113,7 +113,7 @@ func TestProxiedHTTPSUsesTunnelAndInjectedHandshake(t *testing.T) {
 			handshakes = nil
 			mu.Unlock()
 			req, _ := http.NewRequest("GET", target.URL, nil)
-			resp, err := m.Do(&http.Client{Timeout: 2 * time.Second}, req, "u", "cn")
+			resp, err := m.Do(&http.Client{Timeout: 2 * time.Second}, req, "u", "cn", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +162,7 @@ func TestConnectProxyAuthFailureReason(t *testing.T) {
 	}
 	// 改密码会重置健康状态：直接拿传输层发请求，验证 CONNECT 的 407 被识别。
 	m.mu.Lock()
-	tr, err := m.transportLocked(m.data.Nodes[0])
+	tr, err := m.transportLocked(m.data.Nodes[0], "")
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
