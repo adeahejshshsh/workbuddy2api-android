@@ -1,6 +1,26 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：限流包新增配额预过滤与 limit_order API（#311 的 API 层）
+
+`internal/ratelimit` 补齐 #311 需要的全部 API（行为接入见下）：
+
+| API | 用途 |
+|---|---|
+| `RowOf(realm, model)` | 取某 (域, 模型) 的视图行 |
+| `RoutableAccounts(realm, model)` | 该模型**可路由账号数**（已扣掉本地配额到线的号） |
+| `ExcludedAccounts(realm, model)` | 因本地配额到线应**在选号前排除**的账号集合 |
+| `LimitOrder(realm, model)` | 6004 处置顺序：`account_first` / `model_first` |
+| `LocalQuotaExhausted(realm, model)` | 是否全池本地配额都到线 |
+| `ModelLimit.TokenQuotaPct` / `AccountOverrides` | 按比例配额 / 按账号例外 |
+
+`ratelimit` 包自带用例全绿（含 `switch_test.go` 的 6004 两种处置）。
+
+**未接入**：handler 侧的配额预过滤与 `limit_order` 分支（12 个 hunk，433 行）—— 那部分
+依赖 `tried` 从「按请求」改成「按模型分表」以及 `accountBudget` 的 tracker 取值，
+与上一批的预算模型改动重叠，留下一轮做。上游的 `model_limit_switch_test.go` 因此
+**暂不纳入**（它测的正是尚未接入的行为）。
+
 ### 6004 换号不再占用 MaxRotate（#311 的地基）
 
 本仓的轮转预算此前只有两个概念，混在一起：

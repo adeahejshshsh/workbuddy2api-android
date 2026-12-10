@@ -73,12 +73,14 @@ func (p *Panel) modelLimitsPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Op     string                `json:"op"`
-		Limit  *ratelimit.ModelLimit `json:"limit"`
-		Realm  string                `json:"realm"`
-		Model  string                `json:"model"`
-		ID     string                `json:"id"`
-		Policy *ratelimit.Policy     `json:"policy"`
+		Op         string                `json:"op"`
+		Limit      *ratelimit.ModelLimit `json:"limit"`
+		Realm      string                `json:"realm"`
+		Model      string                `json:"model"`
+		ID         string                `json:"id"`
+		LimitOrder string                `json:"limit_order"`
+		Observe    bool                  `json:"observe"`
+		Policy     *ratelimit.Policy     `json:"policy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
@@ -96,6 +98,10 @@ func (p *Panel) modelLimitsPolicy(w http.ResponseWriter, r *http.Request) {
 		_, err = tr.Delete(req.Realm, req.Model)
 	case "preset":
 		_, err = tr.ApplyPreset(req.ID)
+	case "order":
+		_, err = tr.SetLimitOrder(req.Realm, req.Model, req.LimitOrder)
+	case "mode":
+		_, err = tr.SetOnlyObserve(req.Observe)
 	case "reset":
 		_, err = tr.Reset()
 	case "save":
