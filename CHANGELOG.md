@@ -13,6 +13,9 @@
 `5dd3410c` 修了 codex 复审发现的三个问题：代理池也要按凭据隔离、派生池的空闲预算、
 并发安全。`855365a1` 只是 gofmt 常量对齐。
 
+顺带合入 `688887dd`：连接复用用例**先 drain 再 Close**。不读 body 就关，连接不会被
+放回池子 —— 本地机器快、时序凑巧能过，CI 上直接红（`TestSameAccountReusesConn`）。
+
 **本仓适配**：
 - `Client` 补 `connPools *credPools` 字段，`New()` 里 `newCredPools(tr)` 初始化 ——
   缺这行会让 `credPools` 为 nil，测试里直接 panic

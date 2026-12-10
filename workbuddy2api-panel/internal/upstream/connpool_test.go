@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -100,6 +101,9 @@ func TestTwoAccountsDoNotShareConn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}
+		// 必须把 body 读完再 Close，否则连接不会被放回空闲池——
+		// 只 Close 不 drain 在某些平台上会直接关掉底层 TCP（CI 上就栽在这）。
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}
 	if got := count(); got < 2 {
@@ -119,6 +123,9 @@ func TestSameAccountReusesConn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET %d: %v", i, err)
 		}
+		// 必须把 body 读完再 Close，否则连接不会被放回空闲池——
+		// 只 Close 不 drain 在某些平台上会直接关掉底层 TCP（CI 上就栽在这）。
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}
 	if got := count(); got > 1 {
