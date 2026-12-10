@@ -1,6 +1,19 @@
 # 变更记录
 
 ## 未发布
+### 补测试：工具描述在 identity 档下也洗（`b519cebe` 的语义，本仓已有实现）
+
+本仓 `sanitizeTools` 的实现是 `_ = brandGlobal` + 恒调 `sanitizeTextIdentity` ——
+**有意忽略**那个开关。理由是：`features.sanitize_brand_scope=identity` 的语义是「用户说的
+话不改」，而工具描述是客户端作者写的固定模板句，从来不是用户发言。identity 档下漏洗
+等于白送一条 11‑-128 指纹。
+
+**实现早就在，但没有任何测试钉住它。** 新增 `TestSanitizeToolsIgnoresBrandScope`：
+- identity 档（`brandGlobal=false`）下身份句被拍平
+- 描述尾部的真实用法说明保留（不属于指纹）
+- **两档对工具描述的处理必须一致** —— 这条防的是「哪天有人顺手把它改成按
+  `brandGlobal` 分支」，缺口会静默回来
+
 ### 同步上游：请求记录的模型列标出落域（`c5d2f3b7` 的另一半）
 
 cn 与 global 有同名模型，而 `Model` / `ModelEff` 常是**不带域前缀的裸名** —— 没有这一列，
