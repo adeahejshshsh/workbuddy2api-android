@@ -37,6 +37,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/server"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/taskhist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 )
@@ -368,6 +369,13 @@ func main() {
 	// 采样动作挂在余额刷新之后（见 internal/scheduler），这里只管装配与落盘生命周期。
 	balPath := stateSibling(cfg.StateFile, "balance_history.json")
 	bal := balance.New(balPath)
+	// 任务历史：一行一次真实尝试（见 internal/taskhist）。与 state.json 同目录，
+	// 改 state_file 时历史目录跟着走，不需要额外配置项。
+	taskHistPath := stateSibling(cfg.StateFile, "task-history")
+	taskHist := taskhist.Open(taskHistPath, taskhist.DefaultDays, taskhist.DefaultMaxLines)
+	if taskHist != nil {
+		log.Printf("[taskhist] 任务历史已启用: %s（保留 %d 天）", taskHistPath, taskhist.DefaultDays)
+	}
 	bal.Start()
 	defer bal.Stop()
 	log.Printf("[balance] 余额趋势采样已启用: %s 每 %v 一点（%s）", balPath, balance.Interval(), bal.Describe())
@@ -376,7 +384,9 @@ func main() {
 		Pool:     p,
 		Upstream: up,
 		// 余额采样记录器：挂在余额刷新之后，不额外打上游。
-		Balance:                    bal,
+		Balance: bal,
+		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时相关视图返回 501。
+		Tasks:                      taskHist,
 		AccountSpreadSeconds:       cfg.Schedule.AccountSpreadSeconds,
 		AccountSpreadMinutes:       cfg.Schedule.AccountSpreadMinutes,
 		AccountSpreadMinGapSeconds: cfg.Schedule.AccountSpreadMinGapSeconds,
@@ -518,6 +528,8 @@ func main() {
 		Pool:        p,
 		ModelLimits: modelLimits,
 		Balance:     bal, // 余额趋势采样记录器（nil 时该视图返回 501）
+		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时相关视图返回 501。
+		Tasks:       taskHist,
 		Usage:       rec,
 		RequestLog:  requestLog,
 		Upstream:    up,
