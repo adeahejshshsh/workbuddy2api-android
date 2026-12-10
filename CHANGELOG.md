@@ -1,6 +1,27 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：真实限流事件账本 + 区分上游/本地来源（`45392f13`）
+
+**事件账本**（`internal/ratelimit/events.go`）：每次真实限流落一条事件到
+`TrackerConfig.EventPath`，重启后从盘上恢复。坏文件只记错误并返回空表 —— 不能让
+限流页起不来。
+
+**来源区分**（这一条是重点）：`AccountRow` 新增 `LimitSource` / `UpstreamLimited` /
+`LocalLimited`，`Row` 新增 `UpstreamLimitedAccounts` / `LocalLimitedAccounts`。
+
+面板此前只知道「这个号被限了」，不知道是**上游收紧**还是**我们自己挡的** —— 两者处置
+完全不同：上游要等窗口，本地要调配额或降级。上游与本地同时命中时**以上游为准**，但
+`LocalLimited` 仍保留，页面可以显示「上游 6004 + 本地到线」而不是二选一。
+
+**handler 两处记录点**：`upstream_6004`（含上游重置时刻与用量快照）与 `local_quota`
+（本地配额全满 429）。
+
+**未移植**：`0ee5119f` 的「合并重复限流事件」—— 本仓每次限流各记一条，两个号各撞一次
+6004 就是两条事件（按新→旧排序）。上游会按 (域, 模型, 来源, 账号) 在窗口内合并成一条。
+对应地把 `Test6004AccountFirstUsesNextAccountSameModel` 的断言从「`events[0]` 是 u1」
+改成「**存在** u1 的 upstream_6004」。
+
 ### 同步上游：#311 的 handler 接入 —— 配额预过滤 + limit_order（`4f4cd0bf` 完成）
 
 上一批只合了 `internal/ratelimit` 的 API 层。这一批把 **handler 的 12 个 hunk** 接上，

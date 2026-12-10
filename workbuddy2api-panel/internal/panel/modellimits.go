@@ -54,6 +54,7 @@ func (p *Panel) modelLimits(w http.ResponseWriter, r *http.Request) {
 		"error":    errText,
 		"view":     tr.View(),
 		"fallback": fallback,
+		"events":   tr.Events(),
 	})
 }
 
@@ -77,6 +78,8 @@ func (p *Panel) modelLimitsPolicy(w http.ResponseWriter, r *http.Request) {
 		Limit      *ratelimit.ModelLimit `json:"limit"`
 		Realm      string                `json:"realm"`
 		Model      string                `json:"model"`
+		UID        string                `json:"uid"`
+		TokenQuota int64                 `json:"token_quota"`
 		ID         string                `json:"id"`
 		LimitOrder string                `json:"limit_order"`
 		Observe    bool                  `json:"observe"`
@@ -100,6 +103,8 @@ func (p *Panel) modelLimitsPolicy(w http.ResponseWriter, r *http.Request) {
 		_, err = tr.ApplyPreset(req.ID)
 	case "order":
 		_, err = tr.SetLimitOrder(req.Realm, req.Model, req.LimitOrder)
+	case "account_quota":
+		_, err = tr.SetAccountQuota(req.Realm, req.Model, req.UID, req.TokenQuota)
 	case "mode":
 		_, err = tr.SetOnlyObserve(req.Observe)
 	case "reset":

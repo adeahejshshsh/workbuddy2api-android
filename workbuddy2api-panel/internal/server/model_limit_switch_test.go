@@ -119,6 +119,19 @@ func Test6004AccountFirstUsesNextAccountSameModel(t *testing.T) {
 	if got := up.seenModels(); len(got) != 2 || got[0] != "m1" || got[1] != "m1" {
 		t.Fatalf("先换号应两次同模型，得到 %v", got)
 	}
+	// 本仓不合并重复事件（上游 0ee5119f 的合并逻辑未移植）：两个号各记一条，
+	// 按新→旧排序，所以最后撞的 u2 在前。断言「存在 u1 的 upstream_6004」。
+	events := tr.Events()
+	found := false
+	for _, e := range events {
+		if e.Source == "upstream_6004" && e.UID == "u1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("6004 未记录成事件: %+v", events)
+	}
 }
 
 func Test6004ModelFirstUsesSameAccountNextModel(t *testing.T) {
@@ -287,6 +300,10 @@ func TestLocalQuotaAllExhaustedReturns429(t *testing.T) {
 	}
 	if len(up.seenModels()) != 0 {
 		t.Fatalf("全满不应打上游，实际 %v", up.seenModels())
+	}
+	events := tr.Events()
+	if len(events) == 0 || events[0].Source != "local_quota" {
+		t.Fatalf("本地全满未记录成事件: %+v", events)
 	}
 }
 
