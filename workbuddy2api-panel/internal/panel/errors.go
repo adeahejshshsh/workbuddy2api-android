@@ -124,6 +124,10 @@ func kindOf(line string) (kind, code string, sev string) {
 			kind, sev = "WAF IP 级拦截", sevBad
 		case strings.Contains(line, "save auth failed"):
 			kind, sev = "凭证落盘失败", sevWarn
+		case strings.Contains(line, "工具调用流在末帧 usage 前结束"):
+			// 工具调用分片发完就没了末帧 usage：客户端拿着半截 JSON 参数只能拒跑。
+			// 链路 200，但这一回合实际没跑成 —— 与「上游断流（已补截断终态）」分开计数。
+			kind, sev = "工具调用被剪断（无 usage）", sevWarn
 		case strings.Contains(line, "empty upstream stream"):
 			kind, sev = "上游空流", sevWarn
 		case strings.Contains(line, "upstream error frame before first byte"):

@@ -97,6 +97,8 @@ type MarkupRepair struct {
 	inBlock      bool   // 已消费掉 markupOpen，正在块内部累积
 	seen         int    // 识别到的标记块数（含被拒绝的）
 	orphan       int    // 透出的正文里「缺外层 calls 包裹」的 invoke 头个数（只诊断，不转换）
+	residue      int    // 被剪掉的「整行只有 DSML 闭标签」残片行数（issue #346）
+	pending      string // 尾部可能是被增量边界截断的闭标签残片，留到下一片再判
 	rejected     int    // 识别到但未转换的块数（观测/排障用）
 	converted    int    // 已还原的调用数（观测用）
 }
@@ -162,11 +164,92 @@ func countOrphanInvokes(s string) int {
 	return len(markupInvokeRe.FindAllStringIndex(s, -1))
 }
 
+// Residue 返回被剪掉的「整行只有 DSML 闭标签」残片行数。
+//
+// 与 Orphan 是两种不同的漏法：Orphan 数的是「invoke 头在、外层包裹不在」，
+// 本字段数的是连调用头都丢了、只剩闭标签的残片（issue #346）。
+// 上游一条都没漏时它恒为 0，见到非 0 就说明上游又把包裹头吞了。
+func (r *MarkupRepair) Residue() int {
+	if r == nil {
+		return 0
+	}
+	return r.residue
+}
+
+// dsmlResidueLineRe 匹配「整行只有一个 DSML 闭标签」。竖线写死成 [^<>\n]* 而不是
+// markupPipe：上游单竖线变体（`</|DSML| invoke>`）也实测出现过，两种都要认。
+var dsmlResidueLineRe = regexp.MustCompile(`^\s*</[^<>\n]*DSML[^<>\n]*>\s*$`)
+
+// stripResidueLines 剪掉整行只有 DSML 闭标签的行，返回保留部分与被剪行数。
+//
+// 为什么只认「整行」：正文里引述这段语法（前后还有别的字）时不能动，那是用户在
+// 讨论它。窄到整行之后，误伤面只剩「模型被要求原样输出这一行」。
+func stripResidueLines(s string) (string, int) {
+	if !strings.Contains(s, "DSML") {
+		return s, 0
+	}
+	var out strings.Builder
+	dropped := 0
+	for s != "" {
+		line := s
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			line, s = s[:i+1], s[i+1:]
+		} else {
+			s = ""
+		}
+		if dsmlResidueLineRe.MatchString(line) {
+			dropped++
+			continue
+		}
+		out.WriteString(line)
+	}
+	return out.String(), dropped
+}
+
+// residueHoldLen 返回尾部应留到下一片再判定的字节数：只有「整行已全是闭标签」或
+// 「闭标签还没写完」两种形态才留。上游常把标记切在两个 delta 之间，不留就会让
+// 客户端看到半截 `<…DSML… invo`。
+func residueHoldLen(s string) int {
+	tail := s[strings.LastIndexByte(s, '\n')+1:]
+	t := strings.TrimSpace(tail)
+	if t == "" {
+		return 0
+	}
+	if dsmlResidueLineRe.MatchString(t) || (strings.HasPrefix(t, "</") && !strings.Contains(t, ">")) {
+		return len(tail)
+	}
+	return 0
+}
+
+// emitPlain 追加一段**纯正文**：行级剪掉孤立闭标签残片，尾部半行留到下一片再判
+// （上游会把一个标记切在两个 delta 之间）。只用于状态机判定为正文的字节；被拒绝块
+// 的原文回吐走 emitVerbatim，绝不改写。
+func (r *MarkupRepair) emitPlain(b *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	s = r.pending + s
+	r.pending = ""
+	if n := residueHoldLen(s); n > 0 {
+		r.pending, s = s[len(s)-n:], s[:len(s)-n]
+	}
+	kept, dropped := stripResidueLines(s)
+	r.residue += dropped
+	b.WriteString(kept)
+}
+
+// emitVerbatim 追加不许改写的字节：先把留着的半行交还，再原样写出。
+func (r *MarkupRepair) emitVerbatim(b *strings.Builder, s string) {
+	b.WriteString(r.pending)
+	r.pending = ""
+	b.WriteString(s)
+}
+
 // Feed 吃进一段正文增量，返回「应当作为正文透出的部分」与「还原出来的工具调用」。
 // 调用方必须把返回的正文按原顺序写出，并把返回的调用按出现顺序转成 tool_call。
 //
 // 不变量：所有 Feed 的入参拼接后，等于「所有返回的正文 + Flush() + 被成功转换的
-// 标记块原文」。即除了被转换掉的标记块本身，一个字节都不会丢。
+// 标记块原文 + 被剪掉的闭标签残片」。即除了这两类标记，一个字节都不会丢。
 func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 	if !r.Enabled() {
 		return text, nil
@@ -180,20 +263,20 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 			i := markupStartCandidate(s)
 			if i < 0 {
 				r.orphan += countOrphanInvokes(s)
-				emit.WriteString(s)
+				r.emitPlain(&emit, s)
 				break
 			}
 			if len(s)-i < len(markupOpen) {
 				// 起点被截断在增量边界（上游把标记切成了两片）：留到下一片再判定。
 				frag := s[:i]
 				r.orphan += countOrphanInvokes(frag)
-				emit.WriteString(frag)
+				r.emitPlain(&emit, frag)
 				r.hold = s[i:]
 				break
 			}
 			frag := s[:i]
 			r.orphan += countOrphanInvokes(frag)
-			emit.WriteString(frag)
+			r.emitPlain(&emit, frag)
 			s = s[i+len(markupOpen):]
 			r.inBlock = true
 			continue
@@ -202,8 +285,7 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		if k < 0 {
 			if len(s) > markupMaxBlockBytes {
 				// 超长未闭合：不是标记，原文回吐并退出块态。
-				emit.WriteString(markupOpen)
-				emit.WriteString(s)
+				r.emitVerbatim(&emit, markupOpen+s)
 				r.inBlock = false
 				break
 			}
@@ -221,15 +303,14 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		}
 		// 块内不是纯调用（夹带正文 / 工具名不合规 / 参数畸形）：原文回吐，绝不吞字节。
 		r.rejected++
-		emit.WriteString(markupOpen)
-		emit.WriteString(inner)
-		emit.WriteString(markupClose)
+		r.emitVerbatim(&emit, markupOpen+inner+markupClose)
 	}
 	return emit.String(), calls
 }
 
 // Flush 在响应流结束时调用：把仍未判定的尾部缓冲原文交还。未闭合的块连同起始标记
-// 一起回吐——上游发了什么就透出什么。
+// 一起回吐——上游发了什么就透出什么。唯一的例外是尾部正好是闭标签残片：那行仍然
+// 剪掉（它没有可解析的调用头，透出去只会让客户端读成「模型说了句乱码」）。
 func (r *MarkupRepair) Flush() string {
 	if !r.Enabled() {
 		return ""
@@ -240,6 +321,12 @@ func (r *MarkupRepair) Flush() string {
 	}
 	r.hold = ""
 	r.inBlock = false
+	if r.pending != "" {
+		kept, dropped := stripResidueLines(r.pending)
+		r.residue += dropped
+		out = kept + out
+		r.pending = ""
+	}
 	return out
 }
 
@@ -464,6 +551,9 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 		emit, calls := r.Feed(text)
 		emit += r.Flush()
 		if len(calls) == 0 {
+			// 没还原出调用就不动 content：非流式没有救援层，剪掉残片只会把「两行乱码」
+			// 换成「空答复」，两者对客户端都是坏消息（issue #346 只覆盖流式）。
+			// shortcut: 非流式不剪闭标签残片，等到有人在非流式客户端上撞见再加。
 			continue
 		}
 		msg["content"] = emit

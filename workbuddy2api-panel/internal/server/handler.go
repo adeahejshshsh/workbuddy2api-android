@@ -2691,6 +2691,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if cw, ok := w.(*sseCommitWriter); ok {
 				cw.Settle()
 			}
+			// 末帧 usage 是否存在（工具调用流被剪断的判定要用，见下面的 case）。
+			_, usageSeen := stats.Tokens()
 			switch {
 			case upstream.IsSilentEmptyTurn(sErr):
 				// 模型既没说话也没调工具就收尾，而客户端一个字节都没收到（扣帧生效）。
@@ -2862,6 +2864,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						logfmt.Label(acct.UID, acct.NicknameValue()), logName,
 						time.Since(attemptStarted).Round(time.Millisecond), stats.Frames(), sErr)
 				}
+			case stats.SawToolCalls() && !usageSeen && usageRequested(body):
+				// 末帧 usage 缺失 + 见过工具调用分片 = 上游把流剪在 usage 之前结束，客户端
+				// 拿到的参数可能半截（客户端侧报「action arrived cut off partway through」
+				// 就是它）。状态码仍是 200（客户端可见语义不动），但记账不能再记 success，
+				// 否则这块发生率在面板里永远是 0。
+				st.outcome = reqlog.OutcomeInterrupted
+				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
+					logfmt.Label(acct.UID, acct.NicknameValue()), logName, stats.FinishReason())
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
 				st.outcome = reqlog.OutcomeSuccess
@@ -2913,6 +2923,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 参数畸形）。单独记一行，排障时能一眼区分「没识别到」与「识别到但拒绝」。
 				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 					logfmt.Label(acct.UID, acct.NicknameValue()), logName, m, len(declaredTools))
+			} else if n := repair.Residue(); n > 0 {
+				// 包裹头连 invoke 头一起丢了，正文里只剩闭标签：修复层已把这些行剪掉，
+				// 客户端不会看到乱码（issue #346）。见到这条说明上游漏得更彻底。
+				log.Printf("WARN: [server] stream acct=%s model=%s: 剪掉 %d 行无开标签的 DSML 闭标签残片",
+					logfmt.Label(acct.UID, acct.NicknameValue()), logName, n)
 			}
 			// issue #44：声明了 tools 却拿到 finish_reason=stop 且全流零 tool_calls ——
 			// 上游把这个形态当正常收尾，客户端据此认为回合完成、工具一次没跑，用户
