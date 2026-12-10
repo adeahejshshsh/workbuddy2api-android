@@ -62,6 +62,23 @@ type fetchGlobalModelsCache struct {
 	probing bool
 }
 
+// GlobalModelsSnapshot 返回最近一次成功探测的 global 模型名列表（只读缓存，
+// 不触发上游探测；nil = 尚未探测/最近一次失败）。裸名域偏好（issue #320）用它做
+// 「global 目录里有没有这个模型」的否决：缓存命中零成本。
+func (c *Client) GlobalModelsSnapshot() []string {
+	if c == nil {
+		return nil
+	}
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if c.globalModels.names == nil {
+		return nil
+	}
+	out := make([]string, len(c.globalModels.names))
+	copy(out, c.globalModels.names)
+	return out
+}
+
 // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
 const (
 	globalModelsTTL          = time.Hour
