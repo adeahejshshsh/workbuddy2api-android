@@ -90,6 +90,27 @@ const (
 	markupPartial                     // 标记中间断了：调用写了一半
 )
 
+// markupResidueOnly 判断这段正文除 DSML 闭标签与空白外别无内容。
+//
+// 这种形态是「调用块的包裹头被上游丢了」留下的残片（issue #346）：没有 invoke 头、
+// 没有 parameter，客户端解析不出任何调用。它与「完整的调用块」必须分开——后者客户
+// 端会自己执行，前者透出去就是两行乱码。
+func markupResidueOnly(text string) bool {
+	rest := text
+	for {
+		i := strings.Index(rest, "</")
+		if i < 0 {
+			break
+		}
+		j := strings.IndexByte(rest[i:], '>')
+		if j < 0 || !strings.Contains(rest[i:i+j+1], "DSML") {
+			break
+		}
+		rest = rest[:i] + rest[i+j+1:]
+	}
+	return strings.TrimSpace(rest) == ""
+}
+
 // toolCallMarkupState 判断正文里工具调用标记的状态。两类样本的处理方式相反，见上。
 func toolCallMarkupState(text string) markupState {
 	if text == "" {
@@ -103,6 +124,12 @@ func toolCallMarkupState(text string) markupState {
 		}
 	}
 	if !found {
+		return markupNone
+	}
+	if markupResidueOnly(text) {
+		// 只剩闭标签：这不是「客户端能自己执行的调用块」，按没有标记处理。
+		// 否则下面两条判据都会误判——toolonly 以「客户端会解析」为由跳过续写，
+		// 回合于是以两行乱码收尾（issue #346）。
 		return markupNone
 	}
 	t := strings.TrimRight(text, " \t\r\n")

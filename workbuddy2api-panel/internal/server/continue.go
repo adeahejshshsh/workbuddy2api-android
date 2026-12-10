@@ -306,6 +306,20 @@ func bodyHasOutputLimit(body []byte) bool {
 	return has
 }
 
+// usageRequested 上游是否被要求发末帧 usage：PrepareBody 缺省补 {include_usage: true}，
+// 只有客户端显式带 false 时才没有。缺 usage 要判「流被剪断」必须先过这一关。
+func usageRequested(body []byte) bool {
+	var obj struct {
+		StreamOptions *struct {
+			IncludeUsage *bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if json.Unmarshal(body, &obj) != nil || obj.StreamOptions == nil || obj.StreamOptions.IncludeUsage == nil {
+		return true
+	}
+	return *obj.StreamOptions.IncludeUsage
+}
+
 func (r *continueReader) Read(p []byte) (int, error) {
 	for len(r.out) == 0 && !r.done {
 		r.step()
