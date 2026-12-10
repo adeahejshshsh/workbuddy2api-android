@@ -409,6 +409,13 @@ func main() {
 		// 启动补跑去重：与 state.json 同目录，重启多次只在当天补一轮。
 		RunStampFile: filepath.Join(filepath.Dir(cfg.StateFile), "task-runs.json"),
 	})
+	// 扫描周期：0 = 关闭（开关关着时也不启动）。热改走同一入口。
+	if cfg.Pool.QuotaScanEnabled {
+		sch.SetQuotaScanInterval(time.Duration(cfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+		schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+		defer cancelScheduler()
+		sch.StartQuotaScan(schedulerCtx)
+	}
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
@@ -1181,6 +1188,8 @@ func restartRequiredFields(prev, next map[string]any) []string {
 		"listen", "auth_dir", "state_file",
 		"upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds",
 		"upstream.user_agent",
+		// 额度扫描的模型白名单只在装配期注入 scheduler（没有热改入口），改完要重启。
+		"pool.quota_scan_models", "pool.quota_scan_enabled",
 		// 以下字段在启动期被装配进 upstream.Client / server.Handler / auth 包级开关，
 		// 保存路径不碰它们（bug B2）：此前清单漏列 → 面板提示"已立即生效"，
 		// 实际行为直到重启都不变，用户反复点保存怀疑面板坏了。

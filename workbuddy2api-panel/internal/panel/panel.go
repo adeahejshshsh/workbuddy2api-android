@@ -34,6 +34,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/proxypool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/quotascan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/ratelimit"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -93,6 +94,13 @@ type Config struct {
 	// 只读：写入在 scheduler，面板只管展示。
 	Tasks *taskhist.Store
 
+	// 主动配额扫描（见 internal/quotascan）：全部可为零值，视图随之降级。
+	QuotaScan                *quotascan.Recorder
+	RunQuotaScan             func() int
+	QuotaScanEnabled         func() bool
+	QuotaScanIntervalMinutes int
+	QuotaScanBatch           int
+
 	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
 	RescueToday func() map[string]int
@@ -132,6 +140,8 @@ type Panel struct {
 	mux     *http.ServeMux
 	started time.Time
 	logs    *Ring
+	// quotaScanRun 手动触发的运行态（见 quotascan.go）。
+	qsRun quotaScanRunState
 
 	// growthConc 排程成长队列的账号间并发（schedule.growth_concurrency 热改）。
 	// atomic 而非 cfg 字段：面板保存配置后立刻生效，不用重启；0 = 回落 1。
@@ -521,6 +531,8 @@ func (p *Panel) routes() {
 	p.route("GET /panel/api/tasks/skip", p.tasksSkipState)
 	// 账号级后台任务作业（上游 taskjobs.go 同路径）：最近一轮全账号 + 单账号最新。
 	p.route("GET /panel/api/tasks/jobs", p.taskJobsList)
+	p.route("GET /panel/api/quotascan", p.quotaScan)
+	p.route("POST /panel/api/quotascan/run", p.quotaScanRun)
 	p.route("GET /panel/api/accounts/{uid}/tasks/job", p.accountTaskJob)
 	// 实时任务（tasklive.go）：直接向每个启用账号查一次任务表并按 TTL 缓存，供看板
 	// 定时轮询。与 tasks/jobs（后台作业结果）、tasks/scan_all（手动扫描）互补 ——

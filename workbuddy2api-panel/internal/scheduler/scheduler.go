@@ -17,6 +17,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/balance"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/quotascan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/taskhist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -40,12 +41,20 @@ type Config struct {
 	// Tasks 任务历史记录器（可为 nil = 不记录）。见 internal/taskhist。
 	// 只记真实尝试：签到/每日活跃/旅行/成长任务/清扫的终态各一行，
 	// 门控跳过与纯读轮询不入表（否则一天下来全是噪声，真失败反而被淹）。
-	Tasks          *taskhist.Store
-	CheckinHours   []int // 默认 [9, 21]
-	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
-	ActivityHours  []int // 默认 [10]
-	KeepaliveHours []int // 默认 [22]
-	GrowthHours    []int // 默认 [1]：成长任务队列（Sequential 族每日零点解锁一环，
+	Tasks *taskhist.Store
+
+	// QuotaScan 主动配额扫描状态机（nil = 关闭）。见 internal/quotascan。
+	// 与 windowprobe 的分工：探针管「已知满了、等开窗」，扫描管「不知道满没满，去打一枪」。
+	QuotaScan           *quotascan.Recorder
+	QuotaScanModels     []string // 空 = 用每个账号近期观测到的模型
+	QuotaScanBatch      int      // 每轮最多发几条，0 = 用状态机默认
+	QuotaScanMaxFails   int      // 连续失败几次推到下一周期，0 = 默认
+	QuotaScanMaxPerAcct int      // 每账号最多扫多少个模型，0 = 默认 8
+	CheckinHours        []int    // 默认 [9, 21]
+	TravelHours         []int    // 默认 [9,21]：一趟派出 + 一趟领奖闭环
+	ActivityHours       []int    // 默认 [10]
+	KeepaliveHours      []int    // 默认 [22]
+	GrowthHours         []int    // 默认 [1]：成长任务队列（Sequential 族每日零点解锁一环，
 	// 01:00 自动扫描+执行；避开零点整防解锁竞态）
 
 	// ExpiringSoonWindow 快过期积分窗口：签到/余额刷新查余额时，把到期时间
@@ -145,6 +154,10 @@ type Scheduler struct {
 	// balanceInterval 余额刷新间隔（纳秒，0=暂停）。atomic 读写：执行循环每轮读当前值，
 	// SetBalanceInterval 可任意时刻热改（面板保存配置）。
 	balanceInterval atomic.Int64
+
+	// quotaScanInterval 主动配额扫描周期（纳秒，0=关闭）。与 balanceInterval 同款：
+	// 执行循环每轮读当前值，SetQuotaScanInterval 可热改。
+	quotaScanInterval atomic.Int64
 	// balanceJitter 余额刷新周期抖动比例（千分比 0-500 = 0-50%，atomic 读写）。
 	// >0 时下一轮间隔在 ±frac×interval 内稳定偏移（见 humanize.go），不再精确固定
 	// 间隔打卡；账号遍历同时摊开到同量级窗口。0 = 旧行为（精确间隔 + 全并发）。
