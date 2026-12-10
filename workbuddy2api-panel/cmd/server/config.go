@@ -613,6 +613,8 @@ type Config struct {
 		Enabled    bool   `json:"enabled"`     // 默认 true
 		TTL        string `json:"ttl"`         // 会话绑定 TTL，默认 "30m"
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
+		// HistoryDepth 每个会话保留几个候选账号（MRU 列表长度），默认 3。
+		HistoryDepth int `json:"history_depth"`
 	} `json:"session_sticky"`
 
 	// 解析后
@@ -1434,6 +1436,10 @@ func (c *Config) normalize() error {
 	}
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+	}
+	// 负值视为「用默认」：HistoryDepth 0/负 → session.New 内取 3；MaxMessages 负 → 不限。
+	if c.SessionSticky.HistoryDepth < 0 {
+		c.SessionSticky.HistoryDepth = 0
 	}
 	// 快过期窗口：空 = 禁用（ExpiringSoonDur 0）；非空必须可解析（拼写错误 fail fast）。
 	if c.Pool.ExpiringSoon != "" {

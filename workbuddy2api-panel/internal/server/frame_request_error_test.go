@@ -73,10 +73,10 @@ func TestChatFirstFrameRequestErrorKeepsBinding(t *testing.T) {
 	}
 }
 
-// TestChatFirstFrameAccountLevelErrorUnbinds 对照：不在请求级表里的首帧 error 帧
+// TestChatFirstFrameAccountLevelErrorDemotes 对照：不在请求级表里的首帧 error 帧
 // （11130 落 ErrClient）照旧走 fail —— 解绑粘性，让下一轮重新分配。两条路径的差别
 // 是本次改动的全部内容，合并了就说明分支没生效。
-func TestChatFirstFrameAccountLevelErrorUnbinds(t *testing.T) {
+func TestChatFirstFrameAccountLevelErrorDemotes(t *testing.T) {
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		return 200, "data: {\"error\":{\"message\":\"something odd\",\"code\":11130}}\n\ndata: [DONE]\n\n", true
 	})
@@ -95,8 +95,12 @@ func TestChatFirstFrameAccountLevelErrorUnbinds(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[],"metadata":{"conversation_id":"conv-7"}}`)))
-	if _, ok := st.lastUID("conv-7"); ok {
-		t.Errorf("账号级 error 帧应解绑粘性（fail 路径），绑定仍在: %v", st.LoadBinds())
+	// 行为变更（会话 MRU）：账号级失败从「解绑」改成「降级」（session.Demote）——
+	// 号只是此刻不可用，冷却结束后仍握着这段会话的前缀缓存，解绑会让下一段整段 miss。
+	// 单候选时 Demote 保留绑定原样，所以判「绑定仍在」—— 真正的区分点是走了 fail 路径
+	// （号被罚）而不是请求级路径（号不受影响）。
+	if _, ok := st.lastUID("conv-7"); !ok {
+		t.Errorf("账号级 error 帧应走 fail 路径（Demote 保留绑定），绑定却消失了: %v", st.LoadBinds())
 	}
 	if body := rec.Body.String(); !strings.Contains(body, "something odd") {
 		t.Errorf("错误原文应透传给客户端: %s", body)

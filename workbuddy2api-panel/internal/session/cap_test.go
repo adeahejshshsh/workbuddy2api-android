@@ -12,7 +12,7 @@ func TestSessionEntriesCapped(t *testing.T) {
 	r.mu.Lock()
 	// 直接塞到超过上限，避免跑 2 万次 bind。
 	for i := 0; i < maxSessionEntries+500; i++ {
-		r.entries[string(rune(i))+"-"+string(rune(i*7))] = entry{uid: "u1", lastActive: now.Add(-time.Duration(i) * time.Second)}
+		r.entries[string(rune(i))+"-"+string(rune(i*7))] = entry{uids: []string{"u1"}, lastActive: now.Add(-time.Duration(i) * time.Second)}
 	}
 	r.trimLocked()
 	n := len(r.entries)

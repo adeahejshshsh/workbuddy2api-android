@@ -23,9 +23,37 @@ import (
 )
 
 // entry 单条会话绑定。
+//
+// uids 是**有序的候选列表**（MRU：最近成功服务过该会话的号在前），不是单值。
+// 为什么不是单值：上游 prompt cache 按账号隔离，被降级的号只是「此刻不可用」
+// （429 软冷却 600s / 在途占满 / 该模型被 6004 限额），冷却结束后它仍然握着这段
+// 会话的前缀缓存。单值绑定 + 一刀切删除会让下一个请求按哈希落到一个从没见过
+// 的号上，整段前缀 100% miss。保留历史后，降级只把该号后移（Demote），等它恢复
+// 就能原地复用缓存。
+//
+// 列表长度受 Config.HistoryDepth 限制（默认 3；1 = 单值，与历史行为一致）。
 type entry struct {
-	uid        string
+	uids       []string
 	lastActive time.Time
+}
+
+// lead 返回列表首位的 uid（无绑定时空串）。单值语义的调用方（touch 的 CAS 校验、
+// 观测日志）用它，避免到处写 uids[0]。
+func (e entry) lead() string {
+	if len(e.uids) == 0 {
+		return ""
+	}
+	return e.uids[0]
+}
+
+// has 报告 uid 是否在候选列表内。
+func (e entry) has(uid string) bool {
+	for _, u := range e.uids {
+		if u == uid {
+			return true
+		}
+	}
+	return false
 }
 
 // Config 路由依赖；Available 返回"可用账号"（healthy 且未占满在途）的有序 uid 列表，
@@ -33,8 +61,10 @@ type entry struct {
 type Config struct {
 	TTL        time.Duration
 	GCInterval time.Duration
-	Store      redisstore.Store
-	Available  func() []string
+	// HistoryDepth 每个会话保留几个候选账号（MRU 列表长度）。<=0 用 DefaultHistoryDepth。
+	HistoryDepth int
+	Store        redisstore.Store
+	Available    func() []string
 	// AvailableForModel 按请求模型返回"在该模型上可用"的账号（healthy 且未占满在途，
 	// 且未被该模型限流/限额）。nil 时回落 Available（无模型维度，行为与引入前一致）。
 	//
@@ -78,8 +108,16 @@ func New(cfg Config) *Router {
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = 5 * time.Minute
 	}
+	if cfg.HistoryDepth <= 0 {
+		cfg.HistoryDepth = DefaultHistoryDepth
+	}
 	return &Router{entries: map[string]entry{}, cfg: cfg}
 }
+
+// DefaultHistoryDepth 每个会话默认保留的候选账号数（MRU 列表长度）。
+// 3 是经验值：够覆盖「当前号冷却中 + 一个已失败的号」的常见情形，又不至于让
+// 池小的部署（2~3 个号）把所有号都当成"暖号"而失去降级意义。
+const DefaultHistoryDepth = 3
 
 // StartGC 启动后台 GC goroutine（幂等）。进程退出时调 StopGC。
 //
@@ -138,7 +176,7 @@ func (r *Router) LoadFromStore() {
 		if _, exists := r.entries[key]; exists {
 			continue
 		}
-		r.entries[key] = entry{uid: uid, lastActive: now}
+		r.entries[key] = entry{uids: []string{uid}, lastActive: now}
 		r.trimLocked()
 		loaded++
 	}
@@ -181,14 +219,14 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	e, found := r.entries[key]
 	r.mu.RUnlock()
 	if found && !expired(e, now, r.cfg.TTL) {
-		if usable(e.uid) {
+		if usable(e.lead()) {
 			// 续期节流：滑动过期不需要毫秒精度，而每次 touch 都要拿写锁 + 一次
 			// Redis 镜像写。此前每个命中请求都做一遍 —— 全池并发请求串行在同一把
 			// 写锁上，还把异步写放大成「每请求一次」（review M5/H5）。
 			if now.Sub(e.lastActive) >= minTouchInterval {
-				r.touch(key, e.uid, now)
+				r.touch(key, e.lead(), now)
 			}
-			return e.uid, true
+			return e.lead(), true
 		}
 		// 绑定号已冷却/占满 → 失效，落入慢路径重分配。
 	}
@@ -215,7 +253,15 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	bound := r.snapshotBound(now)
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	// 待写的 Redis 镜像：**解锁后**才写（Store 是异步队列，持锁写会把所有请求
+	// 串行在队列上）。用 defer 统一处理，每条 return 路径只登记 pending。
+	var pendingKey, pendingLead string
+	defer func() {
+		r.mu.Unlock()
+		if pendingKey != "" {
+			r.cfg.Store.SetBind(pendingKey, pendingLead, r.cfg.TTL)
+		}
+	}()
 	if r.stopped {
 		// 已关停：不写表（否则无界增长且无人回收），按可用池做无状态轮换（审查 S9）。
 		return uids[hashIndex(key, len(uids))], true
@@ -224,12 +270,30 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	// re-check：并发同 key 可能已被其他 goroutine 分配好。
 	// 锁内只读本地 avail，不再回头调 pool（bug-07）。
 	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, r.cfg.TTL) {
-		if avail[e2.uid] {
-			r.entries[key] = entry{uid: e2.uid, lastActive: now}
-			r.trimLocked()
-			return e2.uid, true
+		// 按 MRU 顺序探测历史候选：首位不可用时，后面的号可能还握着这段会话的
+		// 前缀缓存（只是刚才被软冷却/占满）。命中谁就把谁提到首位 —— 原首位留在
+		// 列表里当 fallback，等它恢复后仍可原地复用缓存。
+		hit := ""
+		for _, uid := range e2.uids {
+			if !avail[uid] {
+				continue
+			}
+			hit = uid
+			break
 		}
-		delete(r.entries, key) // 失效：清掉再分配
+		if hit != "" {
+			promoted := promote(e2.uids, hit)
+			r.entries[key] = entry{uids: promoted, lastActive: now}
+			r.trimLocked()
+			// ⚠️ 不在这里写 Redis 镜像：本函数用 defer Unlock，再手动 Unlock 会 double
+			// unlock（`sync: unlock of unlocked mutex`，在 go test 里表现为整个包 hang）。
+			// 镜像写延到函数返回后（见 ResolveForModel 的 defer）。
+			pendingKey, pendingLead = key, promoted[0]
+			return hit, true
+		}
+		// 不删 entries：老候选保留在列表尾部 —— 冷却结束后仍握着这段会话的前缀缓存，
+		// 下次 MRU 探测能把它们重新提回首用（删掉等于永久丢掉，P0 回归）。
+		// Redis 镜像仍要删：它指向此刻不可用的号，重启后不该被读回来（bug #10）。
 		// 必须同时删 Redis 镜像（bug #10）：Unbind/gcOnce 都成对调了 DelBind，
 		// 这一处漏了 —— 重启后 LoadFromStore 会把旧绑定读回来，会话又被钉到那个
 		// 不可用的号上（表现为「重启后某会话持续 503 / 换不动号」），要等 TTL 到期。
@@ -251,9 +315,15 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	uid := pool2[hashIndex(key, len(pool2))]
 
 	prev, existed := r.entries[key]
-	r.entries[key] = entry{uid: uid, lastActive: now}
+	var next []string
+	if existed {
+		next = r.clampDepth(append([]string{uid}, prev.uids...))
+	} else {
+		next = []string{uid}
+	}
+	r.entries[key] = entry{uids: next, lastActive: now}
 	r.trimLocked()
-	if existed && prev.uid != uid {
+	if existed && prev.lead() != uid {
 		r.cfg.Store.DelBind(key)
 	}
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
@@ -273,7 +343,9 @@ func (r *Router) snapshotBound(now time.Time) map[string]bool {
 		if expired(v, now, r.cfg.TTL) {
 			continue
 		}
-		bound[v.uid] = true
+		for _, u := range v.uids {
+			bound[u] = true
+		}
 	}
 	return bound
 }
@@ -281,18 +353,42 @@ func (r *Router) snapshotBound(now time.Time) map[string]bool {
 // minTouchInterval 快路径滚动 lastActive 的最小间隔（滑动续期节流）。
 const minTouchInterval = 5 * time.Second
 
+// promote 把 uid 提到列表首位（已存在则去重后置顶）。
+func promote(uids []string, uid string) []string {
+	out := make([]string, 0, len(uids)+1)
+	out = append(out, uid)
+	for _, u := range uids {
+		if u != uid {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// clampDepth 把候选列表截断到 HistoryDepth（超出部分是最久未用的号）。
+func (r *Router) clampDepth(uids []string) []string {
+	depth := r.cfg.HistoryDepth
+	if depth <= 0 {
+		depth = DefaultHistoryDepth
+	}
+	if len(uids) <= depth {
+		return uids
+	}
+	return uids[:depth]
+}
+
 // touch 滚动 lastActive 并异步镜像（只在快路径命中时写最后一次）。
 func (r *Router) touch(key, uid string, now time.Time) {
 	r.mu.Lock()
 	cur, ok := r.entries[key]
-	if !ok || cur.uid != uid {
+	if !ok || cur.lead() != uid {
 		// 归属已变就别写回去（bug 8）：并发换号的时序是「A 快路径命中 uid1 →
 		// B 因 uid1 失败轮转到 uid2 并 Bind → A 的续期迟到」，无条件覆盖会把会话
 		// 钉回那个刚失败的号（连 Redis 绑定一起写错，重启后恢复的还是错绑定）。
 		r.mu.Unlock()
 		return
 	}
-	r.entries[key] = entry{uid: uid, lastActive: now}
+	r.entries[key] = entry{uids: []string{uid}, lastActive: now}
 	r.mu.Unlock()
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
 }
@@ -307,16 +403,75 @@ func (r *Router) Bind(key, uid string) {
 	now := time.Now()
 	r.mu.Lock()
 	old, existed := r.entries[key]
-	r.entries[key] = entry{uid: uid, lastActive: now}
+	var uids []string
+	switch {
+	case existed && old.has(uid):
+		uids = r.clampDepth(promote(old.uids, uid))
+	case existed:
+		uids = r.clampDepth(append([]string{uid}, old.uids...))
+	default:
+		uids = []string{uid}
+	}
+	r.entries[key] = entry{uids: uids, lastActive: now}
 	r.mu.Unlock()
 	// 节流镜像写（bug #9）：handler 每次 chat 成功都调本方法，而无条件 SetBind 会
 	// 把 Redis 异步队列（1024 条 / 8 worker）打满 —— 丢的不只是绑定，
 	// pool.SaveState 的快照也走同一个队列，会一起丢。touch 早有 minTouchInterval，
 	// 这里对齐：绑定值没变且在窗口内就不重复镜像。
-	if existed && old.uid == uid && now.Sub(old.lastActive) < minTouchInterval {
+	if existed && old.lead() == uid && now.Sub(old.lastActive) < minTouchInterval {
 		return
 	}
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+}
+
+// Demote 把 uid 从候选列表里降到**末位**（账号级失败时调用）。
+//
+// 与 Unbind 的区别：Unbind 把整个会话解绑，下次重新哈希 —— 那是「内容/请求级失败」
+// 的处置（换哪个号都一样）。账号级失败（冷却、限流、额度）只说明**这个号**不行，
+// 会话本身没问题，把它降到末位、让下一个暖号顶上即可：既不丢前缀缓存，也不会因为
+// 一次失败就把整条候选链丢掉重新哈希到冷号上。
+func (r *Router) Demote(key, uid string) bool {
+	if key == "" || uid == "" {
+		return false
+	}
+	now := time.Now()
+	r.mu.Lock()
+	e, found := r.entries[key]
+	if !found || !e.has(uid) {
+		r.mu.Unlock()
+		return found
+	}
+	if len(e.uids) <= 1 {
+		e.lastActive = now
+		r.entries[key] = e
+		lead := e.lead()
+		r.mu.Unlock()
+		r.cfg.Store.SetBind(key, lead, r.cfg.TTL)
+		return true
+	}
+	demoted := make([]string, 0, len(e.uids))
+	for _, u := range e.uids {
+		if u != uid {
+			demoted = append(demoted, u)
+		}
+	}
+	demoted = append(demoted, uid)
+	r.entries[key] = entry{uids: demoted, lastActive: now}
+	lead := demoted[0]
+	// 新首位本身也不可用时不写镜像：否则 Redis 存着一个死号，下一个请求的 Resolve
+	// 又把可用号提回首用再写一次，一个请求两次 SetBind，列表来回抖。
+	mirror := true
+	if r.cfg.Available != nil {
+		avail := r.availableSet("")
+		if !avail[lead] {
+			mirror = false
+		}
+	}
+	r.mu.Unlock()
+	if mirror {
+		r.cfg.Store.SetBind(key, lead, r.cfg.TTL)
+	}
+	return true
 }
 
 // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
