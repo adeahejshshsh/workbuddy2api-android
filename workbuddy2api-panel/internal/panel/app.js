@@ -829,7 +829,7 @@ function invalidatePackages() { lastPackages = null; lastPackagesAt = 0; }
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', balhist: '余额趋势', models: '模型与档位', config: '配置', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射', tasks: '任务中心', quotascan: '额度扫描' };
+const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', balhist: '余额趋势', models: '模型与档位', config: '配置', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射', tasks: '任务中心', quotascan: '额度扫描', restrict: '连坐暂停' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -7164,7 +7164,27 @@ async function runQuotaScan() {
   }
 }
 
+/* 一键解除 11140 风控连坐暂停（域级）。后端幂等：本来没暂停就回空 map。 */
+async function releaseRestriction() {
+  const btn = $('btnRestrictRelease'), note = $('restrictNote');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('restriction/release', { method: 'POST' });
+    const rel = r.released || {};
+    const names = { cn: '国内版', global: '国际版' };
+    const realms = Object.keys(rel);
+    if (note) note.textContent = realms.length
+      ? '已解除：' + realms.map(k => (names[k] || k) + '（原剩余 ' + rel[k] + '）').join('、')
+      : '当前没有域处于暂停';
+  } catch (e) {
+    if (note) note.textContent = '解除失败：' + (e.message || e);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* 事件绑定放在本块末尾：前端测试会按函数边界切片跑 node 校验，
    绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
+if ($('btnRestrictRelease')) $('btnRestrictRelease').onclick = releaseRestriction;
 if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });

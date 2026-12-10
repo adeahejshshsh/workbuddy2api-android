@@ -113,7 +113,11 @@ type Recorder struct {
 	// 显形，否则面板上只是"某个模型突然没了统计"，无从判断是被限流还是真没流量。
 	droppedNewBuckets int64
 
-	stopOnce    sync.Once
+	stopOnce sync.Once
+	// aliasMerge 统计层模型别名归并（默认关，见 SetAliasMerge）：聚合时把
+	// models.aliases 里的客户端名并到它指向的真实模型。只影响报表口径，
+	// 不改桶的存储键 —— 开关随时关掉，历史数据立即按原样呈现。
+	aliasMerge  func(realm, model string) string
 	startedFlag atomic.Bool // Start 是否跑过（Stop 据此判断要不要等 done，bug B8）
 	stop        chan struct{}
 	done        chan struct{}
@@ -895,10 +899,13 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 			acctRealm[b.UID] = b.Realm
 		}
 
-		if modelAgg[b.Model] == nil {
-			modelAgg[b.Model] = &aggAcc{}
+		// 报表按「归并后」的模型名分组：models.aliases 的客户端名并到真实模型，
+		// 否则同一个上游模型会按调用名分裂成多行（hub 5ca55c6 的口径）。
+		mName := r.statsModel(b.Realm, b.Model)
+		if modelAgg[mName] == nil {
+			modelAgg[mName] = &aggAcc{}
 		}
-		modelAgg[b.Model].add(b)
+		modelAgg[mName].add(b)
 
 		if strings.HasPrefix(b.Scope, "h:") {
 			scope := strings.TrimPrefix(b.Scope, "h:")
@@ -1017,6 +1024,27 @@ func canonicalUsageModel(model string) string {
 		return "(unknown)"
 	}
 	return model
+}
+
+// SetAliasMerge 打开统计层模型别名归并：fn(realm, model) 返回别名指向的真实
+// 模型名，空串 = 不改名。只影响聚合口径（ByModel / ModelWindow），桶仍按出站
+// 真实名存储。fn 为 nil 关闭，与未接时逐字节一致。
+func (r *Recorder) SetAliasMerge(fn func(realm, model string) string) {
+	if r == nil {
+		return
+	}
+	r.aliasMerge = fn
+}
+
+// statsModel 报表口径的模型名：先归并别名，再归一化（去域前缀 / 空值占位）。
+// 顺序不能反——别名表的键是归一化小写、可带域前缀的形态，先剥前缀会查不到。
+func (r *Recorder) statsModel(realm, model string) string {
+	if r != nil && r.aliasMerge != nil {
+		if dst := r.aliasMerge(realm, model); dst != "" {
+			model = dst
+		}
+	}
+	return canonicalUsageModel(model)
 }
 
 func creditKeyed(m map[string]*creditAcc) []CreditAgg {
