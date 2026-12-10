@@ -197,7 +197,9 @@ const src = fs.readFileSync(process.argv[2], 'utf8');
 	const start = src.indexOf('function trimFixed');
 const end = src.indexOf('function usKpi');
 if (start < 0 || end < 0) throw new Error('credit helpers not found');
-const ctx = { Number, String, RegExp };
+// overviewData 是 remarkOf 的服务端数据源（备注优先读它）；沙箱里给空池，
+// 让 remarkText/remarkName 能跑通而不改变被测行为。
+const ctx = { Number, String, RegExp, overviewData: { accounts: [] } };
 vm.createContext(ctx);
 vm.runInContext(
   src.slice(start, end) +

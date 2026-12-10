@@ -5876,8 +5876,16 @@ function remarksAll() {
   return remarksCache;
 }
 function remarkKey(uid) { return String(uid == null ? '' : uid).slice(0, 8); }
+/* remarkOf 读备注：**服务端优先**，localStorage 回落。
+   服务端 remark（Pool.SetRemark，PR #178 起的字段）是权威源 —— 换设备/换浏览器还在，
+   别人也看得到。localStorage 那份是历史包袱：早先只存在本机，留着当回落，
+   让用户已有的本地备注不至于一夜消失。 */
 function remarkOf(uid) {
-  const k = remarkKey(uid);
+  const u = String(uid == null ? '' : uid);
+  if (!u) return '';
+  const acc = ((overviewData && overviewData.accounts) || []).find(s => s.uid === u);
+  if (acc && acc.remark) return String(acc.remark);
+  const k = remarkKey(u);
   return k ? String(remarksAll()[k] || '') : '';
 }
 /* 纯文本上下文（title / toast / confirm / option / textContent）不能塞 HTML。

@@ -1,6 +1,31 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：账号备注改读服务端（`8d4642be` 的核心语义）
+
+**此前前端一直读浏览器本地。** 后端 `Pool.SetRemark` 与落盘、`POST /panel/api/accounts/{uid}/remark`、
+`/panel/api/accounts` 下发 `remark` 字段**本仓全都有** —— 但 `remarkOf()` 读的是
+`localStorage`，于是：
+
+- 换设备 / 换浏览器 → 备注消失
+- 别人打开面板 → 看不到你写的备注
+- 服务端存着一份，前端从来不读
+
+改成**服务端优先，localStorage 回落**：
+
+```js
+const acc = ((overviewData && overviewData.accounts) || []).find(s => s.uid === u);
+if (acc && acc.remark) return String(acc.remark);
+```
+
+localStorage 那份是历史包袱（早先只存本机），留着当回落 —— 用户已有的本地备注不至于
+一夜消失。
+
+**配套的测试沙箱**：三个 vm 用例（`TestAppJSExpiryRowsExpandToAmounts` /
+`TestAppJSDailyBarsTitlePerBar` / `TestQuotaScanStateRenders`）只截取 app.js 片段并注入
+stub，`remarkOf` 引入 `overviewData` 依赖后 stub 不够。给它们补 `overviewData: { accounts: [] }`
+—— 空池，不改变被测行为。
+
 ### 修复：`remarkText` 只有调用没有定义（本仓既有 bug）
 
 `app.js` 里有 **3 处调用** `remarkText`，但**从来没有定义**：
