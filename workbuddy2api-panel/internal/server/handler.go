@@ -25,6 +25,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/proxypool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/ratelimit"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
@@ -36,7 +37,10 @@ import (
 type Config struct {
 	Pool     *pool.Pool
 	Upstream *upstream.Client
-	APIKey   string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
+	// ProxyPool 代理池实例（可选）：仅供 /healthz/proxy 与面板观测。未注入时该探针
+	// 返回 configured=false（不适用），不会误报。
+	ProxyPool *proxypool.Manager
+	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
 	// MetricsEnabled 为 true 才注册 GET /metrics（Prometheus 文本）。缺省关闭：
 	// 指标里含池健康分布，不该默认对外暴露。
 	MetricsEnabled bool
@@ -365,6 +369,10 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("GET /metrics", h.withAuth(h.promMetrics))
 	}
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	// 认证债务 / 代理池健康是两条独立的告警维度：用 HTTP 状态码给 Kuma 这类探活直接用，
+	// 不必依赖 JSON path 查询（不同版本面板的 JSON 断言支持不一致）。
+	h.mux.HandleFunc("GET /healthz/auth", h.healthzAuth)
+	h.mux.HandleFunc("GET /healthz/proxy", h.healthzProxy)
 	// 存活探针（bug P2-2）：/healthz 是「可服务」语义（池里没有可用账号就 503），
 	// 用它做容器健康检查会让"刚起来还没加账号"的容器永远 unhealthy，
 	// 下游 depends_on: service_healthy 直接永久卡住。进程活着就该 2xx，用 /livez。
@@ -483,7 +491,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
 	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
 	// 门外（面板是唯一的在线恢复入口）。
-	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
 		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
 	}
@@ -654,6 +662,71 @@ func (h *Handler) capacity(w http.ResponseWriter, r *http.Request) {
 // atRestKeySource 是 auth.AtRestKeySource 的测试接缝：/status 的三态（builtin/
 // env/file）不需要真的改进程环境变量就能覆盖。生产路径恒等于 auth.AtRestKeySource。
 var atRestKeySource = auth.AtRestKeySource
+
+// proxyPoolHealth 统计启用中的代理节点与其中健康数；未配置代理池时 configured=false。
+// probed 用于区分「还没探测」与「探测失败」：启动后第一轮探测要几十秒，
+// 这段窗口不能当成节点全死。
+func (h *Handler) proxyPoolHealth() (total, healthy, probed int, configured bool) {
+	if h.cfg.ProxyPool == nil {
+		return 0, 0, 0, false
+	}
+	snap := h.cfg.ProxyPool.Snapshot()
+	for _, p := range snap.Proxies {
+		if !p.Enabled {
+			continue
+		}
+		total++
+		if p.Status != "pending" {
+			probed++
+		}
+		if p.Status == "healthy" {
+			healthy++
+		}
+	}
+	return total, healthy, probed, true
+}
+
+// healthzAuth 认证债务专用探活：0 重登债务且 0 封禁才 200。
+//
+// 刻意不把 renew_dead 计入失败：那些号现在还能用，只是到期会断；把它变成 7×24 红灯
+// 会让真正的「已死待重登」告警被淹掉。倒计时由 /healthz 的字段与 5 分钟审计负责。
+func (h *Handler) healthzAuth(w http.ResponseWriter, r *http.Request) {
+	auth := h.cfg.Pool.AuthSummary()
+	status := http.StatusOK
+	if auth.ReauthRequired > 0 || auth.Restricted > 0 {
+		status = http.StatusServiceUnavailable
+	}
+	w.Header().Set("X-Service", ServiceName)
+	writeJSON(w, status, map[string]any{
+		"reauth_required":    auth.ReauthRequired,
+		"restricted":         auth.Restricted,
+		"renew_dead":         auth.RenewDead,
+		"access_expiring_7d": auth.AccessExpiring7d,
+		"access_expiring_3d": auth.AccessExpiring3d,
+		"session_dead":       auth.SessionDead,
+	})
+}
+
+// healthzProxy 代理池专用探活：启用节点健康率 <80% 即 503。
+//
+// 单节点抖动不该触发告警（65 个节点里死 1 个是常态），但死到 20% 就说明订阅/落地
+// 线路出了系统性问题。未配置代理池视为不适用，返回 200 且 configured=false。
+func (h *Handler) healthzProxy(w http.ResponseWriter, r *http.Request) {
+	total, healthy, probed, configured := h.proxyPoolHealth()
+	status := http.StatusOK
+	warming := configured && total > 0 && probed*100 < total*80
+	if configured && total > 0 && !warming && healthy*100 < total*80 {
+		status = http.StatusServiceUnavailable
+	}
+	w.Header().Set("X-Service", ServiceName)
+	writeJSON(w, status, map[string]any{
+		"configured": configured,
+		"total":      total,
+		"healthy":    healthy,
+		"probed":     probed,
+		"warming_up": warming,
+	})
+}
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
@@ -1497,6 +1570,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	if strings.TrimSpace(peek.Model) == "" {
+		// OpenAI-compatible clients sometimes omit model when only one model is
+		// configured. Fall back to the upstream "auto" router instead of sending
+		// an empty model id and turning a harmless omission into 400
+		// model_unavailable. Requests that name a model are untouched.
+		peek.Model = "auto"
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			obj["model"] = "auto"
+			if nb, merr := json.Marshal(obj); merr == nil {
+				body = nb
+			}
+		}
+	}
 	// 会话上下文（面板「请求事件日志」展开看）：/messages 与 /responses 都先转成
 	// chat 体再进来，所以这一处就覆盖三条入站协议。开关关时为零值 nil，不落盘。
 	if h.loadLive().RecordContext {

@@ -104,6 +104,14 @@ type Status struct {
 	// AccessExpires access token 到期时刻（零值 = 未知）。RenewDead 时它就是断服时刻，
 	// 面板据此倒计时——「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种决策。
 	AccessExpires time.Time `json:"access_expires,omitempty"`
+	// AuthState 机器可读的认证状态，给监控/告警/面板共用，避免各处再解析 reason 文案：
+	//   ok           正常
+	//   renew_dead   RT 已被上游吊销，AT 仍有效（chat 可用，到期即断）
+	//   session_dead 已出现 401/12153 但未到禁用阈值（待重登，仍可能被调度）
+	//   reauth       已因登录态失效被禁用，需人工重新登录
+	//   restricted   上游封禁/风控（11140、unusual activity、违规文书），重登无用
+	//   disabled     其它原因被禁用（人工/未知）
+	AuthState string `json:"auth_state"`
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
