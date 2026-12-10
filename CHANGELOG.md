@@ -1,6 +1,35 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：#311 的 handler 接入 —— 配额预过滤 + limit_order（`4f4cd0bf` 完成）
+
+上一批只合了 `internal/ratelimit` 的 API 层。这一批把 **handler 的 12 个 hunk** 接上，
+#311 至此完整：
+
+- **`tried` 按模型分表**：本地配额/6004 降级会换模型再试，同一账号在 M 上被跳过不代表
+  它在 T1 上也该被跳过 —— 共用一张表会让「先换模型」那条路一个号都选不出来。
+- **`fallbackTried` 按账号分表**：A 在 M 上把 T1/T2 都试过，不该挡住 B 的降级路线；
+  `activeFallbackTried` 跟着当前账号切换。
+- **`fallbackTo` 锚在 `bareModel`**：多级降级后 `curModel` 已是链上的目标，再拿它查链会
+  查不到（目标模型通常没有自己的链），于是「先换模型」走完一级就原地打转。
+- **`setOutboundModel` / `applyFallback` 拆开**：前者只切模型不记「已试过」——
+  「先换模型到链尾、再回原模型换号」那一步不是一次 fallback。
+- **配额预过滤**：本地配额到线的账号在**选号前**排除，不消耗换号预算。
+- **`limit_order` 两种处置**：`account_first`（先换号）/ `model_first`（先换模型、链尾回原模型换号）。
+- **两个 429 出口**：`local_quota_exhausted`（本地配额全满）与 `model_limit_hold`
+  （`on_hit=hold` 全满）—— 都不再落到 503 `no_healthy_account`，那是「账号不可用」，
+  客户端会按服务端故障重试。
+
+**两个必须记的坑**：
+
+1. **`quotaExcluded` 必须按当前 `curModel` 现算**。它在循环头算一次、hop 降级循环又把
+   `curModel` 改了 —— 用降级前的集合会把新模型上还有额度的号一起排掉，表现为
+   `503 no_healthy_account` 且 `tried=0`（号一个都没试）。三条降级用例同时红。
+2. **降级成功后要重置 `accountTries` / `accountBudgetSpent`**。新模型有自己的 tried 表
+   与换号预算；不重置的话「两号都 6004 → 降级到 m2」会卡在预算已花光的状态，永远选不到号。
+
+上游的 `model_limit_switch_test.go`（5 条 6004 用例 + 本地配额用例）**全部纳入并通过**。
+
 ### 同步上游：限流包新增配额预过滤与 limit_order API（#311 的 API 层）
 
 `internal/ratelimit` 补齐 #311 需要的全部 API（行为接入见下）：
