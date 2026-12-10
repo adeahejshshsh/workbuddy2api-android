@@ -5880,6 +5880,13 @@ function remarkOf(uid) {
   const k = remarkKey(uid);
   return k ? String(remarksAll()[k] || '') : '';
 }
+/* 纯文本上下文（title / toast / confirm / option / textContent）不能塞 HTML。
+   ⚠️ 本仓此前**只有调用没有定义**（3 处：任务分段标题、额度扫描行、余额曲线 title），
+   一旦那些路径真的执行就会 ReferenceError。 */
+function remarkText(uid, name) {
+  const r = remarkOf(uid);
+  return r ? r + ' ' + name : name;
+}
 /* nameHtml 必须是已转义的 HTML；有备注时返回「备注 + 原标识（浅色虚体）」 */
 function remarkName(uid, nameHtml) {
   const r = remarkOf(uid);
