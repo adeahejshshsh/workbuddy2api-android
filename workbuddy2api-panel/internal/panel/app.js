@@ -7680,7 +7680,7 @@ function renderQuotaScan(d) {
   tb.innerHTML = rows.map(r => {
     const [tag, why] = qsState(r);
     return '<tr>' +
-      '<td><code>' + esc(String(r.uid || '').slice(0, 12)) + '</code></td>' +
+      '<td>' + remarkName(r.uid, '<code>' + esc(String(r.uid || '').slice(0, 12)) + '</code>') + '</td>' +
       '<td>' + esc(r.model || '') + '</td>' +
       '<td>' + esc(r.realm || '—') + '</td>' +
       '<td>' + tag + '</td>' +
