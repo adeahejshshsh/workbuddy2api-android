@@ -105,6 +105,20 @@ func (s *Scheduler) allowAuthHeal(uid string) bool {
 	return true
 }
 
+// logAuthSkipOnce 同一退避窗口只允许打印一条「跳过 refresh」，避免每轮余额探测刷屏。
+func (s *Scheduler) logAuthSkipOnce(uid string) bool {
+	s.authHealMu.Lock()
+	defer s.authHealMu.Unlock()
+	if s.authHealLogAt == nil {
+		s.authHealLogAt = make(map[string]time.Time)
+	}
+	if t, ok := s.authHealLogAt[uid]; ok && time.Since(t) < authHealBackoff {
+		return false
+	}
+	s.authHealLogAt[uid] = time.Now()
+	return true
+}
+
 // noteAuthHeal 记录一次「refresh 求证」的时刻（成功，或判定为「RT 死但 AT 可用」）。
 func (s *Scheduler) noteAuthHeal(uid string) {
 	s.authHealMu.Lock()

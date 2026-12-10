@@ -17,6 +17,12 @@ import (
 // reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
 var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
 
+// nulPattern 匹配 pattern 里对 NUL 码位的引用：RE2 的 \x{0} / \x00，JS 的 \u0000 / \u{0}。
+// issue #333：上游对这类 pattern 回 11133 整包拒收（上报者实测 400，删掉 pattern 即 200）。
+// 本网关 29 号池 35 次真号请求复现不到（同一 payload 全 200），但丢掉一条 pattern 只是
+// 放宽一条本地入参正则，与 #276 同口径，留着则可能整包工具作废。
+var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
+
 // re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
 // 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
 func re2Pattern(p string) (string, bool) {
@@ -995,12 +1001,14 @@ func normalizeSchemaTree(node any) {
 		//     issue #276：REA 6.9.0 给每个路径字段挂 ^[^\uD800-\uDFFF]*$，上游按 RE2
 		//     解析 → 400/11129「tools 不合规」，整个 tools 请求被拒，客户端所有工具都用
 		//     不了。译完仍编不过（混了别的 RE2 不认的语法）就丢掉这个 pattern：丢它只是
-		//     放宽一条本地正则，留着等于让整包工具被上游否掉。
+		//     放宽一条本地正则，留着等于让整包工具被上游否掉。issue #333：pattern 里引用 NUL
+		//     码位（\x{0} / \x00 / \u0000）时上游同样整包 11133 拒收，按同一口径丢弃。
 		if p, ok := n["pattern"].(string); ok {
 			if strings.Contains(p, `\_`) {
 				p = strings.ReplaceAll(p, `\_`, `_`)
 			}
-			if fixed, compiled := re2Pattern(p); compiled {
+			// NUL 引用（含译后的 \x{0}）与裸 NUL 字节一并按「编不过」处理（issue #333）。
+			if fixed, compiled := re2Pattern(p); compiled && !nulPattern.MatchString(fixed) && !strings.ContainsRune(fixed, 0) {
 				n["pattern"] = fixed
 			} else {
 				delete(n, "pattern")
