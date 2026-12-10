@@ -1885,8 +1885,15 @@ function renderRequestMetrics(m, entries) {
 function reqModelCell(e) {
   const want = e && e.model || '';
   const eff = e && e.model_eff || '';
-  if (!eff || eff === want) return esc(want || '—');
-  return esc(want || '—') + ' <span class="muted" title="' + esc('6004 模型级限流 → 已改用 ' + eff) + '">⤳</span> ' + esc(eff);
+  // 落在哪个域（issue #320）：cn 与 global 有同名模型，而 Model / ModelEff 常是不带域
+  // 前缀的裸名 —— 没有这一列，裸名只能两边都认，看不出这条到底打到了谁。
+  // 后端 reqlog.Event.Realm 由 logging.go 的 event() 从 stat.realm（= acct.Realm()）写入。
+  // 老归档行没有这个键：不给标签也不臆测（空串 ≠ cn）。
+  const realmTag = e && e.realm === 'global' ? ' <span class="realm-tag">国际版</span>'
+    : (e && e.realm ? ' <span class="realm-tag">国内版</span>' : '');
+  const head = esc(want || '—') + realmTag;
+  if (!eff || eff === want) return head;
+  return head + ' <span class="muted" title="' + esc('6004 模型级限流 → 已改用 ' + eff) + '">⤳</span> ' + esc(eff);
 }
 
 /* reqMatch 请求记录筛选：q 对 IP/UA/模型/账号/请求 ID 做空格分词的 AND 包含匹配，

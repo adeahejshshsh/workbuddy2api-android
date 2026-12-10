@@ -2009,3 +2009,22 @@ process.stdout.write(JSON.stringify({
 		t.Fatalf("read-mark=%s\nwant %s", out, want)
 	}
 }
+
+// TestReqModelCellRealmTag 请求记录的模型单元格要标出落域（issue #320）：
+// 裸名在两域都有，只有 realm 能回答「这条打到了谁」。老归档行没有该键时**不臆测**。
+func TestReqModelCellRealmTag(t *testing.T) {
+	js := readPanelFile(t, "app.js")
+	for _, want := range []string{
+		`e.realm === 'global'`,
+		`<span class="realm-tag">国际版</span>`,
+		`<span class="realm-tag">国内版</span>`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("reqModelCell 缺少 %q", want)
+		}
+	}
+	// 空 realm 不许落成「国内版」：那会让升级前的旧行看起来像 cn。
+	if strings.Contains(js, `(e.realm || 'cn')`) {
+		t.Error("空 realm 不应被当成 cn —— 旧行会显示成错误的域")
+	}
+}
