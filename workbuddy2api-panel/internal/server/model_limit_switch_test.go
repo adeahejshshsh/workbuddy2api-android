@@ -119,6 +119,20 @@ func Test6004AccountFirstUsesNextAccountSameModel(t *testing.T) {
 	if got := up.seenModels(); len(got) != 2 || got[0] != "m1" || got[1] != "m1" {
 		t.Fatalf("先换号应两次同模型，得到 %v", got)
 	}
+	// 只断言「有一条 upstream_6004」：哪个号先拿到 429 取决于上游桩的消费顺序，
+	// 不是这条用例要验的东西（CI 上 u1/u2 的先后与本地不同）。本仓也不合并重复事件
+	// （上游 0ee5119f 的合并逻辑未移植），所以不假设条数。
+	events := tr.Events()
+	hit := false
+	for _, e := range events {
+		if e.Source == "upstream_6004" {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		t.Fatalf("6004 未记录成事件: %+v", events)
+	}
 }
 
 func Test6004ModelFirstUsesSameAccountNextModel(t *testing.T) {
@@ -287,6 +301,10 @@ func TestLocalQuotaAllExhaustedReturns429(t *testing.T) {
 	}
 	if len(up.seenModels()) != 0 {
 		t.Fatalf("全满不应打上游，实际 %v", up.seenModels())
+	}
+	events := tr.Events()
+	if len(events) == 0 || events[0].Source != "local_quota" {
+		t.Fatalf("本地全满未记录成事件: %+v", events)
 	}
 }
 

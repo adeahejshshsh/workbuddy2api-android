@@ -28,7 +28,9 @@ func (d Decision) Allow() bool { return d.Action == "" }
 type TrackerConfig struct {
 	// Path 是策略文件路径；空串表示只在内存里跑（测试/未配置持久化时）。
 	Path string
-	Deps Deps
+	// EventPath 是限流事件账本路径；空串表示只存内存（测试）。
+	EventPath string
+	Deps      Deps
 	// RefreshEvery 是后台重算周期；<=0 用 30s。
 	RefreshEvery time.Duration
 	Logf         func(format string, args ...any)
@@ -71,6 +73,7 @@ type Tracker struct {
 	policy      Policy
 	lastErr     error
 	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
+	events      []LimitEvent         // 最近的真实限流事件（新→旧由 Events 排序）
 
 	view      atomic.Pointer[View]
 	decisions atomic.Pointer[map[string]Decision]
@@ -88,6 +91,12 @@ func NewTracker(cfg TrackerConfig) *Tracker {
 	if err != nil {
 		t.lastErr = err
 		t.logf("模型限流映射：%v", err)
+	}
+	if events, eerr := loadLimitEvents(cfg.EventPath); eerr != nil {
+		t.lastErr = eerr
+		t.logf("模型限流映射：%v", eerr)
+	} else {
+		t.events = events
 	}
 	t.policy = NormalizePolicy(p)
 	t.Refresh()

@@ -6559,6 +6559,20 @@ function limitRowHtml(row) {
   '</tr>';
 }
 
+/* 账号行的限流来源：上游 6004 / 上游 429 / 本地配额，不能都揉成「吃紧」。 */
+function mrlAccountLimitTag(acc) {
+  const a = acc || {};
+  const src = String(a.limit_source || '');
+  const upstream = !!a.upstream_limited || src.indexOf('upstream_') === 0;
+  const local = !!a.local_limited;
+  const out = [];
+  if (upstream) {
+    out.push('<span class="tag bad">' + (src === 'upstream_6004' ? '上游 6004' : '上游 429') + '</span>');
+  }
+  if (local) out.push('<span class="tag warn">本地配额</span>');
+  return out.length ? out.join(' ') : '<span class="tag ok">正常</span>';
+}
+
 /* 展开行：账号明细。超过 8 个默认只给前 8 个，后面点「展开全部」。 */
 function limitDetailHtml(row, showAll) {
   const r = row || {};
@@ -6566,10 +6580,11 @@ function limitDetailHtml(row, showAll) {
   const cut = showAll ? list.length : Math.min(list.length, 8);
   const cells = list.slice(0, cut).map(a => {
     const acc = a || {};
-    const limited = acc.limited ? '<span class="tag warn">吃紧</span>' : '<span class="tag ok">正常</span>';
+    const limited = mrlAccountLimitTag(acc);
     const routable = acc.routable ? '' : ' <span class="tag mute">不可路由</span>';
     const why = acc.reason ? '<div class="ml-why">' + esc(String(acc.reason)) + '</div>' : '';
     const accReset = mrlClockLabel(acc.quota_reset_at);
+    const usedCredit = Number(acc.credit_samples || 0) > 0 ? fmtCredit(acc.credits) : '—';
     return '<tr>' +
       '<td>' + esc(String(acc.uid || '')) +
         (acc.nickname ? ' <span class="ml-dim">' + esc(String(acc.nickname)) + '</span>' : '') + routable + '</td>' +
@@ -6579,12 +6594,13 @@ function limitDetailHtml(row, showAll) {
       '<td>' + limited + why + '</td>' +
       '<td>' + esc(mrlUntilLabel(acc.until)) +
         (accReset ? '<div class="ml-sub">额度滚出 ' + esc(accReset) + '</div>' : '') + '</td>' +
+      '<td class="num">' + esc(usedCredit) + '</td>' +
       '<td class="num">' + esc(acc.credits_left == null ? '—' : String(acc.credits_left)) + '</td>' +
     '</tr>';
   }).join('');
   const table = list.length
     ? '<table class="ml-acct"><thead><tr><th>账号</th><th class="num">已用</th><th class="num">剩余</th>' +
-      '<th class="num">占比</th><th>状态</th><th>冷却至</th><th class="num">剩余积分</th></tr></thead><tbody>' +
+      '<th class="num">占比</th><th>状态</th><th>冷却至</th><th class="num">已用积分</th><th class="num">剩余积分</th></tr></thead><tbody>' +
       cells + '</tbody></table>'
     : '<div class="hint">这个模型当前没有账号明细</div>';
   const more = list.length > 8
@@ -6798,6 +6814,7 @@ function applyMrlView(v) {
   renderMrlSummary();
   renderMrlRows();
   renderMrlFoot();
+  renderMrlEvents();
 }
 
 /* 轮询时传 quiet=true：失败保留上一屏数字（闪成空态比过期数字更糟）。 */
@@ -6812,6 +6829,7 @@ async function loadModelLimits(quiet) {
     return;
   }
   mrlFallback = d.fallback || {};
+  mrlEvents = Array.isArray(d.events) ? d.events : [];
   applyMrlView(d.view || null);
 }
 

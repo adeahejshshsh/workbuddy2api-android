@@ -1521,6 +1521,22 @@ body.veil-open { overflow: hidden; }
           </table>
         </div>
       </div>
+      <div class="box" id="mrlEventBox">
+        <header>
+          <h3>最近限流事件 <span class="hint">真实上游 6004 / 429 与本地 429 的触发快照；token/积分是触发时窗口累计，不是本次失败请求的消耗</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="mrlEventNote"></span>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>时间</th><th>域</th><th>模型</th><th>账号</th><th>来源</th>
+              <th class="num">触发时 token</th><th class="num">触发时积分</th><th>重置 / 原因</th><th>建议配额</th>
+            </tr></thead>
+            <tbody id="mrlEventBody"></tbody>
+          </table>
+        </div>
+      </div>
       <div class="hint" id="mrlFoot"></div>
     </section>
     <!-- <<< modellimits-view -->
