@@ -1060,6 +1060,10 @@ type Client struct {
 
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
+	// ModelHeaderTimeout 按模型覆盖 HeaderTimeout（键为裸模型名，可带 realm: 前缀）。
+	// 只在启动时注入；Transport 的 ResponseHeaderTimeout 置 0，由请求级定时器统一裁决，
+	// 否则「慢模型配 600s」会先被全局 300s 掐掉，配置等于没生效。
+	ModelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
 
@@ -1227,6 +1231,41 @@ func (c *Client) chatHTTP() *http.Client {
 		return c.ChatHTTP
 	}
 	return c.HTTP
+}
+
+// SetModelHeaderTimeouts 注入按模型的首字节超时表（键可带 realm: 前缀，启动时归一化）。
+// 只保留正值；空表 = 全部回落 HeaderTimeout。
+func (c *Client) SetModelHeaderTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelHeaderTimeout = out
+}
+
+// normalizeModelKey 把 "cn:glm-5.3-flash" / "GLM-5.3-Flash" 归一成 "glm-5.3-flash"。
+func normalizeModelKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"cn:", "global:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
+// HeaderTimeoutFor 该模型的首字节上限：按模型覆盖优先，否则全局 HeaderTimeout。
+// 恒返回正值 —— 请求路径用 AfterFunc，0 会立刻触发，必须给兜底。
+func (c *Client) HeaderTimeoutFor(model string) time.Duration {
+	if d, ok := c.ModelHeaderTimeout[normalizeModelKey(model)]; ok && d > 0 {
+		return d
+	}
+	if c.HeaderTimeout > 0 {
+		return c.HeaderTimeout
+	}
+	return 300 * time.Second
 }
 
 // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。

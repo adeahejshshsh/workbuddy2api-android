@@ -1,6 +1,35 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：认证债务可观测 + 按模型首字节超时（`71073db3` `eeffd92f` `b175e3b4` `fbe2a357`）
+
+**认证债务拆开看**（`71073db3`）：此前「重登能救」「封禁救不了」「RT 已死正在倒计时」全混在
+一个 `disabled` 里。新增 `Pool.AuthSummary()` 与两个探针端点：
+
+| 端点 | 判据 |
+|---|---|
+| `GET /healthz/auth` | 有 `reauth_required` 或 `restricted` 即 503 |
+| `GET /healthz/proxy` | 启用节点健康率 < 80% 即 503（首轮探测未完成时算 `warming_up`，不报错） |
+
+`renew_dead` **刻意不计入失败**：那些号现在还能用，只是到期会断；把它变成 7×24 红灯会让
+真正的「已死待重登」告警被淹掉。倒计时交给 `/healthz` 字段与 5 分钟审计。
+
+`authStateOf(e)` 把分散在 `disabled`/`reason`/`renewDead`/`sessionDeadFails` 的状态归一成
+一个枚举 —— 监控、面板、告警共用同一判据，**不要在别处再解析 reason 文案**。
+
+**按模型的首字节超时**（`eeffd92f`）：`upstream.model_header_timeout_seconds` 可按模型覆盖，
+键可带 `realm:` 前缀。慢推理模型给 600s、快模型压到 240s，坏号/坏节点更早换，不搞一刀切。
+`Transport.ResponseHeaderTimeout` 置 0，由请求级定时器统一裁决 —— 否则「慢模型配 600s」
+会先被全局 300s 掐掉，配置等于没生效。
+
+**5 分钟差分审计**（`b175e3b4`）：`authAudit` 只在状态**变化**时打日志/推送。
+
+**断流归因**（`fbe2a357`）：客户端还在、上游断了 → 记 502 `stream_error`，不再记成
+「客户端中断」；且不罚账号（中途断流无法可靠归因，一条抖动链路会拖垮整个池）。
+
+**本仓适配**：本仓代理池是 `*proxypool.Manager` 且不在 `upstream.Client` 里，
+`/healthz/proxy` 改读新增的可选字段 `Config.ProxyPool`（未注入时 `configured=false`，不误报）。
+
 ### 同步上游：裸名域偏好 `models.bare_realm`（`874c25c8` + `bdfb799f`，#320）
 
 裸名（不带 `cn:` / `global:` 前缀）此前**恒走 cn 域**。新增三档：

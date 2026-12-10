@@ -310,8 +310,12 @@ func main() {
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
 	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
+	// 按模型的首字节上限（键可带 realm: 前缀）。为空时全部回落 HeaderTimeout。
+	up.SetModelHeaderTimeouts(cfg.ModelHeaderTimeoutDurations())
 	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
-		tr.ResponseHeaderTimeout = up.HeaderTimeout
+		// 0 = 交给请求级定时器（ChatStreamContext），否则慢模型的 600s 会先被
+		// 全局值掐掉；短 RPC 仍由 HTTP.Timeout 约束，不受影响。
+		tr.ResponseHeaderTimeout = 0
 	}
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
@@ -729,6 +733,9 @@ func main() {
 		SendResolve:      cfg.Alerting.SendResolve,
 	}, h.AlertSource())
 	go alertMon.Run(ctx)
+	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
+	// 都从这里出，不再要求运维盯面板。
+	go authAudit(ctx, p, alertMon)
 	// 上游目录改版监控（watchdog.*，缺省关闭）：盯住「客户端实际看到的 /v1/models」
 	// 的指纹，变了就经告警通道推一条（没配 webhook 时只写日志）。首轮只建基线。
 	if cfg.Watchdog.Enabled {
