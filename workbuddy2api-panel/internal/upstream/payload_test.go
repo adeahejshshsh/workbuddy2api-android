@@ -647,3 +647,44 @@ func TestNormalizeToolParameters11129(t *testing.T) {
 		}
 	})
 }
+
+// TestNormalizeToolPatternsDropsNulCodePoint issue #333：pattern 里引用 NUL 码位时上游整包
+// 11133 拒收。丢掉这条 pattern（只放宽本地入参正则），其余字段不动；不含 NUL 的同类写法必须保留。
+func TestNormalizeToolPatternsDropsNulCodePoint(t *testing.T) {
+	patternOf := func(t *testing.T, out string) (string, bool) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("out not json: %v", err)
+		}
+		props := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
+		s, ok := props["v"].(map[string]any)["pattern"].(string)
+		return s, ok
+	}
+	bs := string(byte(92))
+	cases := []struct {
+		name string
+		json string // 客户端 JSON 里的 pattern 原文（含 JSON 转义）
+		want bool   // 出站是否保留 pattern
+	}{
+		{"re2 nul braced", `^[^` + bs + bs + `x{0000}]*$`, false},
+		{"re2 nul hex", `^[^` + bs + bs + `x00]*$`, false},
+		{"js nul double escaped", `^[^` + bs + bs + `u0000]*$`, false},
+		{"js nul single escaped", `^[^` + bs + `u0000]*$`, false}, // 解码成裸 NUL 字节
+		{"caret notation kept", `^[^` + bs + bs + `^@]*$`, true},
+		{"non-nul hex class kept", `^[^` + bs + bs + `x41]*$`, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"v":{"type":"string","pattern":"` + c.json + `"}}}}}]}`
+			out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+			got, ok := patternOf(t, out)
+			if ok != c.want {
+				t.Fatalf("pattern kept = %v, want %v (got %q)", ok, c.want, got)
+			}
+			if c.want && got != `^[^`+bs+`^@]*$` && got != `^[^`+bs+`x41]*$` {
+				t.Fatalf("pattern disturbed: %q", got)
+			}
+		})
+	}
+}

@@ -118,7 +118,10 @@ type Scheduler struct {
 	// authHealMu/authHealAt 余额 401 → refresh 求证的退避时刻（uid → 上次求证成功时刻）。
 	// 见 balance_401.go：降级 token 每轮探测都会 401，不做退避就会一天轮换 288 次 RT。
 	authHealMu sync.Mutex
-	authHealAt map[string]time.Time
+	// authHealLogAt 上次打印「跳过 refresh」的时刻：退避期内每 5 分钟一轮探测，
+	// 不加限流会把日志刷成 7 行/5 分钟；同一窗口只留一条即可证明退避在工作。
+	authHealLogAt map[string]time.Time
+	authHealAt    map[string]time.Time
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
 	// rearmSchedule/rearmBalance 是「排程已变，立即重算」通知：Run 与余额刷新循环各自消费，

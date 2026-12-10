@@ -674,9 +674,14 @@ func (m *Manager) resetLocked(id string) {
 	m.generation[id]++
 	delete(m.health, id)
 	delete(m.exit, id) // 换了地址就是换了出口，旧画像不能留着
-	if tr := m.transports[id]; tr != nil {
-		tr.CloseIdleConnections()
-		delete(m.transports, id)
+	// 按前缀清：transports 的键是 nodeID 或 nodeID+"\x00"+凭据键（见 transportKey）。
+	// 只删裸 id 会把按账号分出来的池留在 map 里——它们还指着旧地址的拨号器，
+	// 节点改地址/密码后对已用过的账号不生效，删节点则永远泄漏。
+	for k, tr := range m.transports {
+		if k == id || strings.HasPrefix(k, id+"\x00") {
+			tr.CloseIdleConnections()
+			delete(m.transports, k)
+		}
 	}
 }
 
