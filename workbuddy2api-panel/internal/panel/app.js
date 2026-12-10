@@ -1830,6 +1830,53 @@ function reqCreditCell(e) {
   return Number.isFinite(v) ? trimFixed(v.toFixed(2)) : '<span class="muted">—</span>';
 }
 
+/* ── 请求记录 CSV 导出 ───────────────────────────────────────────────
+   导出的是**当前筛选后的列表**（与表格可见行一致，受「最近 N 条」上限），
+   不是归档全量；转义与公式注入防护口径同 kiro2cc 的 usage CSV 导出。 */
+const REQ_CSV_HEADER = ['time', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id'];
+
+/* reqCsvField RFC 4180 字段转义。guardFormula 用于模型 / UA / 账号这类来自客户端或
+   上游的文本：以 = + - @ 或制表/回车开头时前置单引号，避免被 Excel / WPS 当公式执行。 */
+function reqCsvField(value, guardFormula) {
+  const s = String(value == null ? '' : value);
+  const guard = guardFormula && /^[=+\-@\t\r]/.test(s);
+  if (!guard && !/[",\r\n]/.test(s)) return s;
+  return '"' + (guard ? "'" : '') + s.replace(/"/g, '""') + '"';
+}
+
+function reqCsvTime(iso) {
+  const d = new Date(iso || '');
+  if (isNaN(d.getTime())) return '';
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+    p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function reqCsvText(rows) {
+  const lines = [REQ_CSV_HEADER.join(',')];
+  const labels = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
+  for (const e of rows || []) {
+    const model = (e && e.model) || '';
+    const eff = (e && e.model_eff) || '';
+    const total = Number(e && e.total_tokens || 0) ||
+      (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
+    lines.push([
+      reqCsvField(reqCsvTime(e && e.time), false),
+      reqCsvField(e && e.status ? String(e.status) + ' ' + (labels[e && e.outcome] || e.outcome || '') : '', false),
+      reqCsvField(!model ? '' : (eff && eff !== model ? model + '->' + eff : model), true),
+      reqCsvField(e && e.account, true),
+      reqCsvField(e && e.client_ip, true),
+      reqCsvField(e && e.user_agent, true),
+      reqCsvField(e && e.duration_ms == null ? '' : e.duration_ms, false),
+      reqCsvField(total, false),
+      reqCsvField(e && e.credit_known ? e.credit : '', false),
+      reqCsvField(e && e.request_id, true),
+    ].join(','));
+  }
+  // BOM 让 Excel 按 UTF-8 识别中文；CRLF 是 RFC 4180 的换行。
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
 /* renderRequestTable 渲染请求记录表。来源列是这一版的重点：IP 用等宽字体方便扫，
    UA 单行截断（完整值在 title 里，行本身用 requestLogText 作 tooltip）。 */
 function renderRequestTable() {
@@ -1957,6 +2004,13 @@ if ($('reqOutcome')) $('reqOutcome').onchange = () => {
 };
 if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
 if ($('btnReqReload')) $('btnReqReload').onclick = loadLogs;
+if ($('btnReqCsv')) $('btnReqCsv').onclick = () => {
+  const list = reqEntries.filter(e => reqMatch(e));
+  if (!list.length) { toast('当前列表没有可导出的请求记录', 'err'); return; }
+  // 复用模型限流导出的 blob 下载助手（函数声明提升，定义在文件后部不影响）。
+  mrlDownload('request-logs-' + mrlStamp() + '.csv', reqCsvText(list), 'text/csv;charset=utf-8');
+  toast('已导出 ' + list.length + ' 条', 'ok');
+};
 // 时间范围：默认「全部历史」——请求记录页的历史行为就是"取最近 N 条"，
 // 加一个默认收窄的区间会让打开页面时看到的条数凭空变少。
 if ($('reqRange')) trangeBind('reqRange', loadLogs, '0');

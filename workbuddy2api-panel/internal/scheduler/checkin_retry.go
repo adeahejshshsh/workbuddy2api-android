@@ -7,6 +7,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/taskhist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -34,15 +35,33 @@ func (s *Scheduler) checkinOne(ctx context.Context, a *auth.Auth, uid string) (b
 		// 「今天已签到」是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 		if upstream.IsAlreadyCheckin(err) {
 			s.cfg.Pool.NoteCheckinDone(uid)
+			// 这是「事实查询」得到的既成状态，不是本次发起的写操作：用 RecordOnce
+			// 保证同一天多轮巡检只留一行，否则 9:00/21:00 各刷一条同样的记录。
+			_ = s.cfg.Tasks.RecordOnce(taskhist.Entry{
+				UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
+				Trigger: taskhist.TriggerSchedule, OK: true, Status: "already",
+				Note: "上游返回今天已签到（幂等）",
+			})
 			log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(uid, a.Nickname))
 			return true, nil
 		}
 		log.Printf("checkin %s: %v", logfmt.Label(uid, a.Nickname), err)
+		// 每一次失败都记（不用 RecordOnce）：失败次数本身就是信号，
+		// 一天失败三次和失败一次是两件事。
+		_ = s.cfg.Tasks.Record(taskhist.Entry{
+			UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
+			Trigger: taskhist.TriggerSchedule, OK: false, Status: "failed",
+			Note: taskhist.SanitizeNote(err.Error()),
+		})
 		return false, err
 	}
 	// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在重复触发时
 	// 出现），成功也落一行。
 	s.cfg.Pool.NoteCheckinDone(uid)
+	_ = s.cfg.Tasks.Record(taskhist.Entry{
+		UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
+		Trigger: taskhist.TriggerSchedule, OK: true, Status: "ok", Note: "签到成功",
+	})
 	log.Printf("checkin %s: 签到成功", logfmt.Label(uid, a.Nickname))
 	return true, nil
 }
