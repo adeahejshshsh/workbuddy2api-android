@@ -2379,7 +2379,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				row, _ := tr.RowOf(realm, curModel)
 				resetAt, _ := time.Parse(time.RFC3339, row.QuotaResetAt)
 				tr.RecordLimitEvent(ratelimit.LimitEvent{
-					At: time.Now(), Realm: realm, Model: curModel, Source: "local_quota",
+					At: time.Now(), Realm: realm, Model: curModel,
+					Source: ratelimit.LimitSourceLocalQuota, Scope: ratelimit.LimitEventScopePool,
 					Tokens: row.Pool.UsedTokens, Credits: row.Pool.UsedCredits,
 					Requests: row.Usage.Requests, ResetAt: resetAt,
 					Reason: "all accounts reached the local token quota",
@@ -2608,7 +2609,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					mtr.RecordLimitEvent(ratelimit.LimitEvent{
 						At: time.Now(), Realm: realm, UID: acct.UID, Model: curModel,
-						Source: "upstream_6004", Tokens: snap.Tokens, Credits: snap.Credits,
+						Source: ratelimit.LimitSourceUpstream6004, Scope: ratelimit.LimitEventScopeAccount,
+						Tokens: snap.Tokens, Credits: snap.Credits,
 						CreditSamples: snap.CreditSamples, Requests: snap.Requests,
 						UpstreamCode: 6004, ResetAt: resetAt, Reason: string(respBody),
 					})
