@@ -27,6 +27,22 @@ var upstreamReasoningModelPrefixes = []string{
 
 // trimRealmPrefix 去掉 cn:/global: 路由前缀（本仓没有独立的 SplitRealmPrefix，
 // thinking.go 与 kimi_tools.go 也都是就地剥，这里集中一处给镜像用）。
+// SplitRealmPrefix 解析网关的 realm 前缀协议（"[realm:]model"）：
+// 取第一个 ":"，前段恰为 "cn"/"global" 才剥离；否则视为裸名，realm 回落 "cn"。
+// 大小写敏感（前缀必须是精确的小写枚举）。
+//
+// 与 trimRealmPrefix 的分工：那个只剥前缀（老调用方只要裸名）；本函数同时给出
+// realm —— 面板「用这个号测这个模型」要按 realm 选端点（issue #334）。
+func SplitRealmPrefix(model string) (realm, bare string) {
+	if i := strings.IndexByte(model, ':'); i >= 0 {
+		switch model[:i] {
+		case "cn", "global":
+			return model[:i], model[i+1:]
+		}
+	}
+	return "cn", model
+}
+
 func trimRealmPrefix(model string) string {
 	m := strings.TrimSpace(model)
 	for _, p := range []string{"cn:", "global:"} {

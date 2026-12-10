@@ -418,6 +418,34 @@ func probeFrameHasContent(v any) bool {
 	return false
 }
 
+// ModelProbeResult 面板「用这个号测这个模型」的结果（issue #334）。
+type ModelProbeResult struct {
+	OK      bool          // 通了（拿到首个有效帧）
+	Limited bool          // 限流/额度满
+	ResetAt time.Time     // 上游给的重置时刻（可能零值）
+	Detail  string        // 失败回执（按 rune 截断）
+	Elapsed time.Duration // 从发出到拿到结论
+}
+
+// ProbeModel 手动测一条 (账号, 模型) 线：发一次最小对话，只回报结果。
+//
+// 与自动探针的两处差别：
+//   - 不过 pool.WindowProbeBlocked 那套闸门。用户点「测试」就是问「现在这个号能不能
+//     调这个模型」，被「冷却中/暂停/积分保底」挡回去等于不回答。
+//   - 不写回池状态。冷却、熔断、权重、额度窗口一律不动：一次旁路请求的成败不该影响
+//     真实流量（同 quotascan 口径）。
+func (s *Scheduler) ProbeModel(ctx context.Context, uid, model string) ModelProbeResult {
+	start := time.Now()
+	if s.cfg.Pool == nil || s.cfg.Upstream == nil {
+		return ModelProbeResult{Detail: "调度器未接入账号池或上游"}
+	}
+	opened, limited, resetAt, detail := s.fireWindowProbe(ctx, pool.ModelWindow{UID: uid, Model: model})
+	return ModelProbeResult{
+		OK: opened, Limited: limited, ResetAt: resetAt,
+		Detail: detail, Elapsed: time.Since(start),
+	}
+}
+
 // shortUID 日志里的账号称呼：前 8 位，不落完整 UID（同 dump.go 口径）。
 func shortUID(uid string) string {
 	if len(uid) > 8 {
