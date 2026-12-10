@@ -2166,6 +2166,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		clear(tried)
 		return true
 	}
+	// 换号预算（#311）：与 MaxRotate 正交的两个概念，别混。
+	//
+	//   MaxRotate       —— 一次请求最多**换几次号**（运维配的总闸）。i-- 的路径
+	//                      （排队等待、内容抢救、同账号换模型）不消耗它。
+	//   silentBudget    —— 静默回合救援的**额外**名额（命中才 +1），不占 MaxRotate。
+	//   accountBudget   —— 6004「先换号」这条路最多走几个**不同账号**。
+	//
+	// 为什么要有第三个：6004 换号如果也消耗 MaxRotate，MaxRotate=1 的部署在第一个号
+	// 撞 6004 后就直接落到 429/503 —— 而池里别的号可能还有这个模型的免费窗口。
+	// 所以 6004 换号走 i--（不占 MaxRotate），由 accountBudget 兜住「别把整池刷一遍」。
+	//
+	// accountBudget 的取值：优先用限流 tracker 算出的「可路由账号数」（它已扣掉本地
+	// 配额到线的号）；tracker 未装配或算不出（返回 0）时退回**池内该域可用账号数** ——
+	// 退回 MaxRotate 会让单账号/小池部署退化成「试一个就放弃」，正是这条要修的病。
+	accountTries := 0
+	accountBudgetSpent := false
+	// 取值：池内该域可用账号数。合入 #311 后可优先用限流 tracker 的
+	// RoutableAccounts（它已扣掉本地配额到线的号，比这里更准）。
+	accountBudget := len(h.cfg.Pool.AvailableUIDsForRealm(realm))
+	if accountBudget <= 0 {
+		accountBudget = 1
+	}
 	for i := 0; i < h.cfg.MaxRotate+silentBudget; i++ {
 		if stopRotate {
 			break
@@ -2215,7 +2237,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
-		if stickyUID != "" {
+		// 换号预算用完时不再选新号：只走 acct==nil 的 fallback/429 出口。
+		if !accountBudgetSpent && stickyUID != "" {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
@@ -2229,7 +2252,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				acct = nil
 			}
 		}
-		if acct == nil {
+		if acct == nil && !accountBudgetSpent {
 			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
 			// （healthyForModel），realm 谓词过滤跨域账号。
 			// 选号与在途占位在**同一把锁内**完成（check-then-act 收敛，见 pool.pick.go）。
@@ -2455,6 +2478,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						i--
 						continue
 					}
+				} else {
+					// 没有降级目标 —— 这是 6004 的**默认处置：换号重试同一个模型**。
+					//
+					// 不占 MaxRotate（i--）：MaxRotate=1 的部署在第一个号撞 6004 后若直接
+					// 落到 429/503，池里别的号可能还有这个模型的免费窗口。由 accountBudget
+					// 兜住「别把整池刷一遍」：达到预算后仍再进一轮，让 acct==nil 的
+					// fallback/429 出口有机会执行（否则最后一个号 6004 会直接退出循环）。
+					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+					fail(acct.UID)
+					accountTries++
+					if accountTries >= accountBudget {
+						accountBudgetSpent = true
+						log.Printf("model rate limit: %s (6004, account-first, uid=%s, account_try=%d/%d, budget spent)",
+							logModel(bareModel), acct.UID, accountTries, accountBudget)
+					}
+					i-- // 换号不占 MaxRotate：大池子要能用完所有账号
+					continue
 				}
 			}
 			// 11128 第一层抢救：出站脱敏被关掉时先把它打开重试一次。
