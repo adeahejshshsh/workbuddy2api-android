@@ -1614,7 +1614,11 @@ function mdRowHtml(m, pr) {
   const vis = '<td class="vis"><label title="' + (m.hidden
       ? '当前不对下游暴露：客户端列表里看不到且点名调用会被拒绝；打开即恢复'
       : '当前对下游暴露：关闭后 /v1/models 不再列出该模型，点名调用直接拒绝') + '">' +
-    '<input type="checkbox" data-model-id="' + esc(m.id) + '"' + (m.hidden ? '' : ' checked') + '>可见</label></td>';
+    '<input type="checkbox" data-model-id="' + esc(m.id) + '"' + (m.hidden ? '' : ' checked') + '>可见</label>' +
+    // 单模型测试（issue #334）：钉在一个指定账号上发一条最小对话。
+    '<div style="margin-top:4px">' + (mdTestResults[m.id] || '') +
+    '<button class="xs ghost" type="button" data-test-id="' + esc(m.id) +
+    '" title="用指定账号发一条最小对话：只看这一次能不能通，不动选号/冷却/权重">测</button></div></td>';
   return '<tr' + (m.hidden ? ' class="md-off"' : '') + '><td class="mark" aria-hidden="true"><i></i></td><td class="who"' + tip + '><div class="nm">' + esc(m.id) + '</div><div class="id">' + esc(m.name || '') + '</div>' + capHtml + '</td>' +
     '<td class="num">' + rateCell(m) + '</td>' +
     '<td>' + (m.default_effort ? '<span class="tag ok">' + esc(m.default_effort) + '</span>' : '<span style="color:var(--ink-3)">—</span>') + '</td>' +
@@ -1622,6 +1626,10 @@ function mdRowHtml(m, pr) {
     '<td class="num">' + (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
     outCell(m, pr) + '</tr>';
 }
+
+// mdTestResults 单模型测试的最近结果（模型 id → 一小段 HTML）。放在渲染数据里而不是
+// 直接改 DOM：表格每轮刷新都会重建行，直接写 DOM 的结果会被冲掉。
+let mdTestResults = {};
 
 function renderModels() {
   const tb = $('mdBody');
@@ -1639,6 +1647,60 @@ function renderModels() {
   // 以后往 #mdCount 加任何样式类都会被这一行清掉。
   $('mdCount').classList.toggle('src-off', filtered);
 }
+
+// 行内「测」（issue #334）：点一下出「账号下拉 + 发」，选中的账号发一条最小对话。
+// 服务端是旁路观测 —— 不动选号、冷却、权重，所以这次失败不会影响真实流量。
+$('mdBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button[data-test-id]');
+  if (!btn) return;
+  const id = btn.dataset.testId;
+  const cell = btn.closest('td.vis');
+  if (!cell || cell.querySelector('[data-test-pick]')) return;
+  let list = lastAccountsList || [];
+  if (!list.length) {
+    try { const o = await api('overview'); list = Array.isArray(o.accounts) ? o.accounts : []; }
+    catch (e) { toast('读取账号列表失败：' + e.message, 'err'); return; }
+    if (!list.length) { toast('号池为空，没有可测的账号', 'err'); return; }
+  }
+  const opts = list.map(s => '<option value="' + esc(s.uid) + '">' +
+    esc(s.nickname || String(s.uid).slice(0, 8)) +
+    '（' + (s.realm === 'global' ? '国际版' : '国内版') + (s.disabled ? '·停用' : '') + '）</option>').join('');
+  const box = document.createElement('div');
+  box.setAttribute('data-test-pick', '1');
+  box.style.marginTop = '4px';
+  box.innerHTML = '<select style="max-width:150px">' + opts + '</select> ' +
+    '<button class="xs primary" type="button" data-go="1">发</button> ' +
+    '<button class="xs ghost" type="button" data-cancel="1">取消</button>';
+  cell.insertBefore(box, btn);
+  const sel = box.querySelector('select');
+  box.querySelector('[data-cancel]').addEventListener('click', () => box.remove());
+  const go = box.querySelector('[data-go]');
+  go.addEventListener('click', async () => {
+    const who = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : sel.value;
+    go.disabled = true; go.textContent = '测试中…';
+    let r;
+    try {
+      r = await api('models/test', { method: 'POST', body: JSON.stringify({ uid: sel.value, model: id }) });
+    } catch (e) {
+      box.remove();
+      mdTestResults[id] = '<span class="id" style="color:var(--err)">✗ ' + esc(e.message || String(e)) + '</span>';
+      renderModels();
+      return;
+    }
+    box.remove();
+    // 结论直接用服务端给的三态：通了 / 额度满（给了重置时刻）/ 其它错误带原始回执。
+    const head = r.ok ? '✓ ' : (r.limited ? '⏳ 额度满 ' : '✗ ');
+    const bits = [(r.elapsed_ms / 1000).toFixed(1) + 's'];
+    if (r.reset_at) bits.push('重置 ' + fmtLocalDateTime(r.reset_at));
+    if (!r.ok && r.detail) bits.push(String(r.detail).slice(0, 60));
+    // 点了国际站的模型却选了国内站的号：上游必然 11102/11158，先点名，别让人以为是号坏了。
+    if (r.realm_mismatch) bits.push('号在' + (r.account_realm === 'global' ? '国际站' : '国内站'));
+    mdTestResults[id] = '<div class="id" style="color:' + (r.ok ? 'var(--ok)' : 'var(--err)') + '">' +
+      esc(head + bits.join(' · ')) + '</div><div class="id" style="color:var(--ink-3)">' + esc(who) + '</div>';
+    renderModels();
+    toast(r.ok ? '可用：' + id : '不可用：' + id + (r.detail ? '（' + r.detail + '）' : ''), r.ok ? 'ok' : 'err');
+  });
+});
 
 function resetModelFilter() {
   // 清掉待触发的防抖定时器（bug B14）：输入关键字后 120ms 内点「重置」，

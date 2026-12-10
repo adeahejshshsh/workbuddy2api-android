@@ -491,6 +491,8 @@ func (p *Panel) routes() {
 	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
 	p.route("POST /panel/api/request_logs/clear", p.requestLogsClear)
 	p.route("GET /panel/api/models", p.models)
+	// 单模型测试：把一次最小对话钉在指定账号上（issue #334）。旁路观测，不动选号状态。
+	p.route("POST /panel/api/models/test", p.modelTest)
 	// (账号 × 模型) 手动开关：运维显式禁用某账号的某模型（永久语义，仅手动解）。
 	// 与上游触发的临时冷却（6004/11102）正交，且手动优先。
 	p.route("POST /panel/api/accounts/{uid}/model_toggle", p.modelToggle)
