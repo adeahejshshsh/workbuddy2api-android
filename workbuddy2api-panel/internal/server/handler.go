@@ -55,6 +55,10 @@ type Config struct {
 	Session *session.Router
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
 	StickyCount func() int
+	// StickyMaxMessages 消息条数超过该值的请求不参与粘性绑定（0 = 不限，默认）。
+	// 见 session.TooLongForStick：超长 body 在长连接上更易断连，钉死同号会让重试
+	// 重演失败。默认关闭——开启后这类对话每轮 miss 前缀缓存。
+	StickyMaxMessages int
 	// RedisMode 观测字段（"upstash" / "noop"），供 /status 透出。
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
@@ -1911,11 +1915,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			heldUID = ""
 		}
 	}
-	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
-	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
-	unbindSticky := func() {
+	// demoteSticky 把当前粘性号「降级」而不是删除：号只是此刻不可用（软冷却 /
+	// 在途占满 / 该模型 6004 限额 / realm 不符），冷却结束后它仍握着这段会话的上游
+	// 前缀缓存。直接 Unbind 会让下一轮哈希到一个从没见过这段前缀的号，整段 miss；
+	// Demote 只把它后移，等它恢复就能原地复用缓存（session.Demote）。
+	// 本请求内把 stickyUID 清空，避免本次轮转再撞同一个号。
+	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。
+	demoteSticky := func() {
 		if stickyUID != "" {
-			h.cfg.Session.Unbind(bindKey)
+			h.cfg.Session.Demote(bindKey, stickyUID)
 			stickyUID = ""
 		}
 	}
@@ -1926,7 +1934,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	fail := func(uid string) {
 		releaseHeld()
 		if stickyUID != "" && uid == stickyUID {
-			unbindSticky()
+			// 账号级失败：**降级**而不是解绑 —— 号只是此刻不可用，冷却结束后它仍握着
+			// 这段会话的前缀缓存（session.Demote）。
+			demoteSticky()
 		}
 	}
 	// failKeepBinding 供**请求级错误**（内容拦截 / prompt 超长 / 图片无效 / 参数错 /
@@ -2301,14 +2311,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if !accountBudgetSpent && stickyUID != "" {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
-				// 本次回落普通轮换。
-				unbindSticky()
+				// 粘性号在当前模型不可用或 realm 不符 → 降级到候选末位（不是解绑）。
+				demoteSticky()
 				acct = nil
 			} else if !h.cfg.Pool.Acquire(acct.UID) {
 				// 粘性命中也要在途名额。PickByUIDForModel 只做过滤不占位，这里 CAS
-				// 抢不到就解绑回落普通轮换（普通轮换的占位在选号锁内完成，不会重抢）。
-				unbindSticky()
+				// 抢不到就降级回落普通轮换。
+				demoteSticky()
 				acct = nil
 			}
 		}

@@ -1,6 +1,37 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：会话绑定改为 MRU 候选列表（`5206488f` `0f32cce7` `ae87a133` `ca113925`，#322）
+
+**核心语义变更**：会话绑定从「一个 uid」变成「一串候选 uid（MRU 顺序）」。
+
+账号级失败（软冷却、在途占满、该模型 6004 限额、realm 不符）**不再解绑**，而是把该号
+**降到候选末位**（`Router.Demote`）。理由：冷却结束后它仍握着这段会话的**上游前缀缓存**，
+解绑会让下一段整段 miss —— 冷号从头建缓存，成本与延迟都翻倍。
+
+与之配套：
+
+| 改动 | 内容 |
+|---|---|
+| `Bind` | 新号置顶 + **保留旧候选**（作为 fallback），按 `HistoryDepth`（默认 3）截断 |
+| `Resolve` 慢路径 | 首位不可用时**按 MRU 顺序探测其余候选**，命中谁就把谁提回首用 |
+| 全部候选不可用 | 重新分配，但**不删老候选** —— 它们是冷却后能原地复用的暖号 |
+| `Demote` 镜像 | 新首位本身也不可用时不写 Redis 镜像，避免「一个请求两次 SetBind、列表来回抖」 |
+| 配置 | `session_sticky.history_depth` / `max_messages` |
+
+**本仓踩到的两个坑**：
+
+1. **双重解锁**。`Resolve` 慢路径原有 `defer r.mu.Unlock()`，我加的 MRU 分支又手动
+   `r.mu.Unlock()` 再 `return` → `sync: unlock of unlocked mutex`。在 `go test` 里表现为
+   **整个 panel 包卡住**（goroutine panic 被吞，主测试等它），比普通失败更难定位。
+   修法：用 `defer func(){ r.mu.Unlock(); if pending != "" { SetBind } }()` 把「解锁 +
+   镜像写」收在一处，每条 return 路径只登记 `pendingKey/pendingLead`。
+2. **持锁写 Redis 镜像**。Store 是异步队列，持锁写会把所有请求串行在队列上。
+
+`frame_request_error_test.go` 的 `TestChatFirstFrameAccountLevelErrorUnbinds` 相应改名为
+`...Demotes` 并改断言 —— 这是**行为变更**，不是放宽断言：单候选时 Demote 保留绑定原样，
+所以判「绑定仍在」，真正的区分点是走 `fail` 路径（号被罚）而非请求级路径。
+
 ### 同步上游：合并重复限流事件并统一落账口径（`0ee5119f`）
 
 **为什么合并**：一波风控会在几秒内让几十个请求各撞一次 6004，事件账本会被刷满

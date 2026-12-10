@@ -206,7 +206,7 @@ func (r *Router) boundUID(key string) (string, bool) {
 	r.mu.RLock()
 	e, ok := r.entries[key]
 	r.mu.RUnlock()
-	return e.uid, ok
+	return e.lead(), ok
 }
 
 func TestBindOverridesAndMirrors(t *testing.T) {

@@ -426,6 +426,85 @@ func skipValue(b []byte, i int) (int, bool) {
 	}
 }
 
+// CountMessages 数顶层 "messages" 数组的元素个数，超过 limit 立即返回（零分配）。
+//
+// 用途：会话粘性的「超长请求不钉号」判据。只关心「是否超过阈值」，
+// 因此 limit>0 时数到 limit+1 就停——超长 body（几百轮对话、几 MB）不会被
+// 完整遍历一遍，成本被限制在 O(limit)。
+//
+// 返回 (count, ok)。ok=false 表示 body 不是合法顶层对象 / 没有 messages 数组 /
+// 数组形态超出本包假设——调用方应当按「不知道」处理（不要当成 0 条）。
+func CountMessages(body []byte, limit int) (int, bool) {
+	i := skipSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return 0, false
+	}
+	i++
+	for {
+		i = skipSpace(body, i)
+		if i >= len(body) || body[i] == '}' {
+			return 0, false
+		}
+		key, next, ok := readKey(body, i)
+		if !ok {
+			return 0, false
+		}
+		i = skipSpace(body, next)
+		if i >= len(body) || body[i] != ':' {
+			return 0, false
+		}
+		i = skipSpace(body, i+1)
+		if string(key) == "messages" {
+			if i >= len(body) || body[i] != '[' {
+				return 0, false
+			}
+			i = skipSpace(body, i+1)
+			if i < len(body) && body[i] == ']' {
+				return 0, true
+			}
+			n := 0
+			for {
+				j, ok := skipValue(body, i)
+				if !ok {
+					return 0, false
+				}
+				n++
+				if limit > 0 && n > limit {
+					return n, true // 已确认超限，无需数完
+				}
+				i = skipSpace(body, j)
+				if i >= len(body) {
+					return 0, false
+				}
+				switch body[i] {
+				case ',':
+					i = skipSpace(body, i+1)
+				case ']':
+					return n, true
+				default:
+					return 0, false
+				}
+			}
+		}
+		j, ok := skipValue(body, i)
+		if !ok {
+			return 0, false
+		}
+		i = skipSpace(body, j)
+		if i >= len(body) {
+			return 0, false
+		}
+		switch body[i] {
+		case ',':
+			i++
+		case '}':
+			return 0, false
+		default:
+			return 0, false
+		}
+	}
+}
+
 // Validate 只在测试里用：确认扫描器与整树解析对同一 body 的判定一致。
 func Validate(body []byte) error {
 	var obj map[string]any
