@@ -1,6 +1,21 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：超长会话不参与粘性（`5206488f` 的 `max_messages`）
+
+上一批合 MRU 时**刻意剥掉了这部分** —— 它当时与 panel 的 `auto_all` panic 混在一起，
+CI 红得无法分离。单独做之后边界很清楚：
+
+- `jsonscan.CountMessages(body, limit)`：数顶层 `messages` 元素个数，**到上限即停**
+  （`limit+1` 就返回）。超长 body（几百轮对话、几 MB）不会被完整遍历一遍，成本是
+  O(limit) 而不是 O(body)。
+- `session.TooLongForStick(body, max)`：`max<=0` 恒 false；数不清（非法 body / 没有
+  `messages` 数组）时**不做判断** —— 不能把一个畸形请求当成 0 条。
+- 配置 `session_sticky.max_messages`（0 = 不限）。
+
+为什么要这个：超长会话本身前缀缓存价值低，而粘性会让它**长期占住一个号** —— 一个
+几百轮的会话一旦钉上，那个号对新会话的可选性就下降了。
+
 ### 同步上游：会话绑定改为 MRU 候选列表（`5206488f` `0f32cce7` `ae87a133` `ca113925`）
 
 **语义变更**：会话绑定从「一个 uid」变成「一串候选 uid（MRU 顺序）」。

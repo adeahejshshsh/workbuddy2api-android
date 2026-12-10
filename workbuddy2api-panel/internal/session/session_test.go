@@ -429,3 +429,24 @@ func TestDeriveCacheKeyGivesUserIDClientsPerConversationSlots(t *testing.T) {
 		t.Fatal("不同 user_id 的同一段内容必须分槽（#234 跨用户碰撞）")
 	}
 }
+
+// TestTooLongForStick 超长判据：0=不限；超限返回 true；数不清（非法 body / 无
+// messages）不误判 —— 保持原行为，不把一个畸形请求当成 0 条。
+func TestTooLongForStick(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]}`)
+	if TooLongForStick(body, 0) {
+		t.Fatal("max=0 应恒为 false")
+	}
+	if TooLongForStick(body, 5) {
+		t.Fatal("3 条消息不应超过上限 5")
+	}
+	if !TooLongForStick(body, 2) {
+		t.Fatal("3 条消息应超过上限 2")
+	}
+	if TooLongForStick([]byte(`not json`), 1) {
+		t.Fatal("非法 body 不应被判超长")
+	}
+	if TooLongForStick([]byte(`{"model":"m"}`), 1) {
+		t.Fatal("无 messages 不应被判超长")
+	}
+}
