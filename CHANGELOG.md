@@ -1,6 +1,21 @@
 # 变更记录
 
 ## 未发布
+### 补测试：账号备注的落盘往返（`5aa4b063`）
+
+备注此前只存浏览器 localStorage（#261 改成服务端优先），而**丢数据的唯一可见后果是
+「备注自己消失了」** —— 不报错、不告警，也没人会立刻发现，直到要用的时候。
+
+新增两个用例钉住 `state.json` 的读回路径：
+
+| 用例 | 钉什么 |
+|---|---|
+| `TestSetRemarkPersists` | 首尾空白被去掉；`Flush` → 重新 `New(fp)` → 备注还在；清空也落盘（三次重启验证） |
+| `TestSetRemarkUnknownAndTruncate` | 未知 uid 返回 `false`（面板据此回 404）；超长按 **rune** 截到 `remarkMaxRunes`，不是按字节 |
+
+第二条容易被忽略：按字节截断会把中文切成半个字，而 `remarkMaxRunes` 与 `groupMaxRunes`
+同口径（24），两者不一致的话面板输入框的 `maxlength` 就和后端对不上。
+
 ### 补测试：工具描述在 identity 档下也洗（`b519cebe` 的语义，本仓已有实现）
 
 本仓 `sanitizeTools` 的实现是 `_ = brandGlobal` + 恒调 `sanitizeTextIdentity` ——
