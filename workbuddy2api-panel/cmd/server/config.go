@@ -578,6 +578,14 @@ type Config struct {
 		// 只对上游下发 usage.quota 的模型生效（免费/促销档 `-free` 那类），付费档没有该
 		// 字段。percent 是整数粒度，且 shared_models 非空时只停当前模型。
 		ModelQuotaSkipPercent int `json:"model_quota_skip_percent"`
+		// 主动配额扫描（internal/quotascan）：默认关闭。周期按合法区间钳制 —— 太密会把
+		// 上游打穿、太疏等于没开；0/负数回落默认 360，**不表示关闭**，关闭只由
+		// quota_scan_enabled 决定（两个语义分开）。
+		QuotaScanEnabled         bool     `json:"quota_scan_enabled"`
+		QuotaScanIntervalMinutes int      `json:"quota_scan_interval_minutes"`
+		QuotaScanBatch           int      `json:"quota_scan_batch"`
+		QuotaScanMaxFails        int      `json:"quota_scan_max_fails"`
+		QuotaScanModels          []string `json:"quota_scan_models"`
 		// CreditFloorByRealm 积分保底按域覆盖（issue #147）：键只认 "cn"/"global"，
 		// 未写的域回落 CreditFloor，写 0 = 该域关闭保底。
 		//
@@ -1239,6 +1247,21 @@ func (c *Config) normalize() error {
 	// 「它还在动」）；确认次数 <=0 回落 2，1 合法（立即删，不建议但允许）。
 	if c.Accounts.ReloadDeleteConfirm <= 0 {
 		c.Accounts.ReloadDeleteConfirm = 2
+	}
+	// 主动配额扫描参数：周期按合法区间钳制（30min ~ 7d），0/负数回落 360。
+	switch {
+	case c.Pool.QuotaScanIntervalMinutes <= 0:
+		c.Pool.QuotaScanIntervalMinutes = 360
+	case c.Pool.QuotaScanIntervalMinutes < 30:
+		c.Pool.QuotaScanIntervalMinutes = 30
+	case c.Pool.QuotaScanIntervalMinutes > 10080:
+		c.Pool.QuotaScanIntervalMinutes = 10080
+	}
+	if c.Pool.QuotaScanBatch <= 0 {
+		c.Pool.QuotaScanBatch = 4
+	}
+	if c.Pool.QuotaScanMaxFails <= 0 {
+		c.Pool.QuotaScanMaxFails = 3
 	}
 	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
 	switch v := strings.ToLower(strings.TrimSpace(c.Models.BareRealm)); v {

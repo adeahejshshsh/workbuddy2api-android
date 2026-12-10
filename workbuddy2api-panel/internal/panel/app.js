@@ -829,7 +829,7 @@ function invalidatePackages() { lastPackages = null; lastPackagesAt = 0; }
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', balhist: '余额趋势', models: '模型与档位', config: '配置', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射', tasks: '任务中心' };
+const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', balhist: '余额趋势', models: '模型与档位', config: '配置', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射', tasks: '任务中心', quotascan: '额度扫描' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -849,6 +849,7 @@ function go(v) {
   // 实时任务卡只在「进入本页」时启动一次。不能挂在 refreshVisible（5s 全局轮询）里：
   // 那样用户选的刷新间隔与「关」都会被每 5 秒重置一次，等于失效。
   if (v === 'tasks') startLiveTasks();
+  if (v === 'quotascan') loadQuotaScan();
   // 到期提醒卡片：默认可见，进页面即用 overview 快照渲染（零上游请求，随首页统计
   // 每轮刷新）。不再「打开账号池就打上游」——逐账号实时查在账号多时会卡死面板。
   // 完整逐包明细由卡片上的「检查」按钮显式触发（loadPackages/loadExpiry）。
@@ -7060,3 +7061,110 @@ $('mrlBody').addEventListener('click', e => {
 });
 // <<< modellimits-app
 
+/* ── 主动额度扫描 ─────────────────────────────────────────────────── */
+// 视图只读快照 + 一个手动触发按钮。扫描本身在后台跑，前端轮询即可看进度：
+// 手动触发回 202 后立刻返回，running=true 期间每 3 秒刷一次，结束就停。
+let qsTimer = null;
+let qsRows = [];
+
+// 状态取自后端 last_result（Result* 常量），不是前端猜的：
+// 注意 last_kind 是上游原始 code/原因摘要，成功时是空串——读它会恒显「未知」（issue #342）。
+//   ok=可用 / quota=额度满 / busy=上游繁忙(不算满) / transient=网络抖动 / denied=凭据失效
+const QS_KINDS = {
+  ok: ['<span class="tag ok">可用</span>', ''],
+  quota: ['<span class="tag bad">额度满</span>', '等重置窗口'],
+  busy: ['<span class="tag">上游繁忙</span>', '不算额度满'],
+  transient: ['<span class="tag">抖动</span>', '下次重试'],
+  denied: ['<span class="tag bad">凭据失效</span>', '该号需重新登录'],
+};
+
+function qsState(row) {
+  if (!row.last_try) return ['<span class="tag">未扫过</span>', ''];
+  return QS_KINDS[row.last_result] || ['<span class="tag">未知</span>', ''];
+}
+
+function renderQuotaScan(d) {
+  qsRows = d.rows || [];
+  const en = !!d.enabled;
+  const note = $('qsNote');
+  if (note) {
+    if (!en) note.textContent = '未启用（配置 pool.quota_scan_enabled）';
+    else if (d.running) note.textContent = '扫描中…';
+    else if (d.last_run) note.textContent = '上次手动扫描：' + ago(d.last_run) + '，发出 ' + (d.last_sent || 0) + ' 条';
+    else note.textContent = '周期 ' + (d.interval || 0) + ' 分钟 / 每轮 ' + (d.batch || 0) + ' 条';
+  }
+  const btn = $('btnQuotaScan');
+  if (btn) {
+    btn.disabled = !en || !!d.running;
+    btn.textContent = d.running ? '扫描中…' : '立即扫描一次';
+  }
+  const st = $('qsStats');
+  if (st) {
+    const total = qsRows.length;
+    const ok = qsRows.filter(r => r.last_result === 'ok').length;
+    const blocked = qsRows.filter(r => r.last_result === 'quota').length;
+    st.innerHTML =
+      '<div class="st"><span class="k">配额线</span><b>' + total + '</b></div>' +
+      '<div class="st"><span class="k">可用</span><b>' + ok + '</b></div>' +
+      '<div class="st"><span class="k">已满</span><b>' + blocked + '</b></div>';
+  }
+  const q = (($('qsQ') || {}).value || '').trim().toLowerCase();
+  const rows = !q ? qsRows : qsRows.filter(r =>
+    String(r.uid || '').toLowerCase().includes(q) || String(r.model || '').toLowerCase().includes(q));
+  const tb = $('qsBody');
+  if (!tb) return;
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="9" class="hint">' +
+      (en ? '还没有扫描记录——点右上角「立即扫描一次」，或等下一个周期。' : '功能未启用。') + '</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map(r => {
+    const [tag, why] = qsState(r);
+    return '<tr>' +
+      '<td><code>' + esc(String(r.uid || '').slice(0, 12)) + '</code></td>' +
+      '<td>' + esc(r.model || '') + '</td>' +
+      '<td>' + esc(r.realm || '—') + '</td>' +
+      '<td>' + tag + '</td>' +
+      '<td>' + ago(r.last_try) + '</td>' +
+      '<td>' + ago(r.last_ok) + '</td>' +
+      '<td>' + (r.next_due ? ago(r.next_due).replace('前', '后') : '—') + '</td>' +
+      '<td>' + (r.fails || 0) + '</td>' +
+      '<td class="hint">' + esc(why || r.last_result || '') + '</td>' +
+    '</tr>';
+  }).join('');
+}
+
+async function loadQuotaScan() {
+  try {
+    const d = await api('quotascan');
+    renderQuotaScan(d);
+    // 只在扫描中才继续轮询：扫描一次要几十秒，无限轮询只是白耗请求。
+    if (d.running) {
+      clearTimeout(qsTimer);
+      qsTimer = setTimeout(loadQuotaScan, 3000);
+    }
+  } catch (e) {
+    const note = $('qsNote');
+    if (note) note.textContent = '读取失败：' + (e.message || e);
+  }
+}
+
+async function runQuotaScan() {
+  const btn = $('btnQuotaScan');
+  if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
+  try {
+    await api('quotascan/run', { method: 'POST' });
+    await loadQuotaScan();
+  } catch (e) {
+    // 409 = 已在跑（多标签/双击），刷新一次让按钮回到正确状态即可，不当错误报。
+    if (e.status === 409) { await loadQuotaScan(); return; }
+    const note = $('qsNote');
+    if (note) note.textContent = '触发失败：' + (e.message || e);
+    if (btn) { btn.disabled = false; btn.textContent = '立即扫描一次'; }
+  }
+}
+
+/* 事件绑定放在本块末尾：前端测试会按函数边界切片跑 node 校验，
+   绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
+if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
+if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });

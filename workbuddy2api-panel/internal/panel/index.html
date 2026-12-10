@@ -1028,6 +1028,9 @@ body.veil-open { overflow: hidden; }
       <li><a href="#tasks" data-view="tasks">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 2.5h10v9H8l-3 3v-3H3z"/><path d="M6 6.5h4M6 9h2.5"/></svg>
         任务中心</a></li>
+      <li><a href="#quotascan" data-view="quotascan">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 8h3l2-4 2 8 2-4h3"/></svg>
+        额度扫描</a></li>
       <li><a href="#balhist" data-view="balhist">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 11.5 6 7l3 2.6L14 4.5"/><path d="M14 8.5v-4h-4"/></svg>
         余额趋势</a></li>
@@ -1519,6 +1522,39 @@ body.veil-open { overflow: hidden; }
     </section>
     <!-- <<< modellimits-view -->
     <!-- <<< modelrules-view -->
+    <section class="view" id="view-quotascan" hidden>
+      <div class="box">
+        <header>
+          <h3>主动额度扫描</h3>
+          <span class="grow"></span>
+          <span class="note" id="qsNote">—</span>
+          <button class="xs" id="btnQuotaScan">立即扫描一次</button>
+        </header>
+        <div class="pad">
+          <div class="hint" style="margin-bottom:8px">
+            不等 429 才知情：按周期为每条「账号 × 模型」配额线发一个最小请求，
+            撞到额度上限就把该模型记为冷却。默认关闭（这是真计费请求）。
+            周期与开关在「配置」页的 <code>pool.quota_scan_*</code>。
+          </div>
+          <div class="stats auto" id="qsStats"></div>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>配额线</h3><span class="grow"></span>
+          <input id="qsQ" type="search" class="xs" placeholder="搜索 uid / 模型" aria-label="搜索配额线">
+        </header>
+        <div class="pad" style="overflow:auto">
+          <table class="acc" id="qsTable">
+            <thead><tr>
+              <th>账号</th><th>模型</th><th>域</th><th>状态</th>
+              <th>上次尝试</th><th>上次成功</th><th>下次到期</th><th>连续失败</th><th>说明</th>
+            </tr></thead>
+            <tbody id="qsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="view-config" hidden>
       <form id="cfgForm">
         <div class="box">

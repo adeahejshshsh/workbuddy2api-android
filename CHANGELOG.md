@@ -1,6 +1,36 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：上游模型额度的主动扫描（`62d49e14` `8d52355f` `91878219` `19efd8f0` `78d9a00b` `b596862f` `ffa5f226`）
+
+**不等 429 才知情**：按周期为每条「账号 × 模型」配额线发一个**最小请求**，撞到额度上限就把
+该模型记为冷却。与既有的 windowprobe 分工明确 —— 探针管「已知满了、等开窗」，扫描管
+「不知道满没满，去打一枪」。
+
+**默认关闭**（`pool.quota_scan_enabled`）：这是**真计费请求**，开着就是在花积分。
+
+配置项（`pool.quota_scan_*`）：
+
+| 键 | 语义 |
+|---|---|
+| `quota_scan_enabled` | 开关。**改完要重启**（状态机在装配期建/销毁） |
+| `quota_scan_interval_minutes` | 周期。按合法区间钳制 30min ~ 7d；`0`/负数回落 360，**不表示关闭** —— 关闭只由 enabled 决定，两个语义分开 |
+| `quota_scan_batch` / `quota_scan_max_fails` | 每轮最多几条 / 连续失败几次推到下一周期 |
+| `quota_scan_models` | 白名单，空 = 用每个账号近期观测到的模型。**改完要重启**（装配期注入，没有热改入口） |
+
+`8d52355f` 修了三个 bug：扫描循环空转、401 被误判成额度满、周期热重载不生效。
+`19efd8f0` 修的是按钮绑定被写进 `runQuotaScan` 函数体内（点了没反应）。
+`b596862f` 修的是状态列读 `last_kind`（上游原始 code/原因摘要，**成功时是空串**）导致恒显
+「未知」、可用/已满恒 0 —— 应读 `last_result`。
+
+**本仓适配**：
+- 面板路由用 `p.route(...)` 而非上游的 `p.mux.HandleFunc(...)`
+- 前端代码块（app.js 107 行 + index.html 视图 + 导航 + `TITLES`）整块从上游取回插入，
+  因为 patch 只留下冲突片段
+- 测试三处适配：`nodeBin`/`nodeCmd`（本仓 node 需 linker64 代跑）、
+  `restartRequiredFields` 本仓吃 `map[string]any`（加 `cfgAsMap` 适配层）、
+  配置接口需 `AdminAPIKey`（本仓独立管理门禁）
+
 ### 同步上游：账号任务历史 + 运行日志 CSV 导出（`30bae323` `9fb34fdf` `0dfa41e5` `a1502325`）
 
 **任务历史落盘**（新包 `internal/taskhist`）：签到 / 每日活跃 / 旅行 / 成长任务 / 清扫的
