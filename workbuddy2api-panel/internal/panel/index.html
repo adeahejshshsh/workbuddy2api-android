@@ -1119,6 +1119,9 @@ body.veil-open { overflow: hidden; }
       <!-- 分组筛选（issue #159）：分组是服务端字段，这里只做筛选；
            组内批量按钮平时隐藏，选了某一组才出现 —— 避免「以为在操作整池」。 -->
       <select id="accGroupFilter" aria-label="按分组筛选"><option value="">全部分组</option></select>
+      <!-- 鉴权状态筛选（issue #338）：取值是服务端 auth_state 枚举，与 /healthz 的
+           reauth_required 同一判据 —— 「6 个待重登」得能一键筛出是哪 6 个。 -->
+      <select id="accStateFilter" aria-label="按鉴权状态筛选"><option value="">全部状态</option></select>
       <span id="accGroupActions" hidden>
         <button class="xs" type="button" data-gact="checkin">组内签到</button>
         <button class="xs" type="button" data-gact="pause">组内暂停选号</button>
@@ -1127,6 +1130,7 @@ body.veil-open { overflow: hidden; }
       <span class="sep">/</span>
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
+      <button class="xs" id="btnAccStateCsv" title="导出当前筛选视图的账号状态清单（CSV，不含任何 token）">导出状态清单</button>
       <button class="icon ghost" id="btnTheme" title="切换明暗（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>

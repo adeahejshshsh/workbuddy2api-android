@@ -909,6 +909,27 @@ let lastAccountsList = [];
 // 分组筛选（issue #159）：空串 = 全部分组。只影响**可见行**，不动数据。
 let accGroupFilter = '';
 
+/* 鉴权状态筛选（issue #338）：取值就是服务端 Status.auth_state 的枚举，不在前端另立一套。 */
+const ACC_STATES = [
+  ['reauth', '待重登'], ['restricted', '上游封禁'], ['renew_dead', '续期失效'],
+  ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['ok', '正常'],
+];
+let accStateFilter = '';
+let lastVisibleAccounts = [];
+
+/* syncStateFilter 重建状态下拉（数量按全池算，与 realm 页签同口径）。 */
+function syncStateFilter() {
+  const sel = $('accStateFilter');
+  if (!sel) return;
+  const cnt = {};
+  lastAccountsList.forEach(s => { const k = s.auth_state || ''; cnt[k] = (cnt[k] || 0) + 1; });
+  const opts = ACC_STATES.filter(([k]) => cnt[k]);
+  if (accStateFilter && !opts.some(([k]) => k === accStateFilter)) accStateFilter = '';
+  setHTML(sel, '<option value="">全部状态</option>' + opts.map(([k, label]) =>
+    '<option value="' + k + '">' + esc(label) + ' (' + cnt[k] + ')</option>').join(''));
+  sel.value = accStateFilter;
+}
+
 // refreshGroupFilter 按当前账号列表重建分组下拉；选中值不在新列表里就退回「全部分组」
 // —— 否则筛到一个已清空的组会看到永远空表。
 function refreshGroupFilter() {
@@ -972,6 +993,7 @@ function renderAccounts(list) {
   const cnCnt = total - globalCnt;
 
   refreshGroupFilter();
+  syncStateFilter();
   const elTabs = $('accRealmTabs');
   if (elTabs) {
     const cAll = $('accCntAll'), cCn = $('accCntCn'), cGl = $('accCntGlobal');
@@ -993,6 +1015,11 @@ function renderAccounts(list) {
   if (accGroupFilter) {
     filtered = filtered.filter(s => String(s.group || '') === accGroupFilter);
   }
+  // 鉴权状态与 realm/分组是「与」关系：筛了待重登再筛国内版，看的是国内的待重登。
+  if (accStateFilter) {
+    filtered = filtered.filter(s => (s.auth_state || '') === accStateFilter);
+  }
+  lastVisibleAccounts = filtered;
 
   if (!filtered.length) {
     if (!total) {
@@ -1019,7 +1046,12 @@ function renderAccounts(list) {
       cls = 'off';
       const dk = disabledKind(s.disabled_reason);
       const age = disabledAge(s.disabled_at);
-      tag = '<span class="tag ' + dk.tone + '">' + esc(dk.label) + (age ? ' · ' + esc(age) : '') + '</span>';
+      // label 优先取服务端 auth_state（issue #338）：/healthz 的 reauth_required 与面板
+      // tag 必须同源。此前只按 disabled_reason 正则分类，reauth 号会落到「登录失效」或
+      // 「已禁用」—— 于是 healthz 说 6 个待重登、面板上数不出 6 个。
+      // 取不到 auth_state 时回落 disabledKind 的文本分类；tone 与 age 都是本仓增量，保留。
+      const stLabel = (ACC_STATES.find(([k]) => k === s.auth_state) || [])[1] || dk.label;
+      tag = '<span class="tag ' + dk.tone + '">' + esc(stLabel) + (age ? ' · ' + esc(age) : '') + '</span>';
     }
     else if (s.paused) { cls = 'off'; tag = '<span class="tag warn">已暂停选号</span>'; }
     else if (cool > 0) {
@@ -1875,6 +1907,28 @@ function reqCsvText(rows) {
     ].join(','));
   }
   // BOM 让 Excel 按 UTF-8 识别中文；CRLF 是 RFC 4180 的换行。
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+/* ── 账号状态清单 CSV（issue #338）─────────────────────────────────────
+   与「导出账号」（凭证 JSON）并列：那个含 token、用于换实例；这份**不含任何 token**、
+   用于派活/对账/钉群里。范围 = 当前筛选视图（lastVisibleAccounts）。 */
+const ACC_STATE_HEADER = ['uid', 'nickname', 'realm', 'auth_state', 'disabled_reason', 'session_dead_fails', 'last_fail_at', 'last_success_at'];
+
+function accStateCsvText(rows) {
+  const lines = [ACC_STATE_HEADER.join(',')];
+  for (const s of rows || []) {
+    lines.push([
+      reqCsvField(s && s.uid, false),
+      reqCsvField(s && s.nickname, true),
+      reqCsvField(s && s.realm, false),
+      reqCsvField(s && s.auth_state, false),
+      reqCsvField(s && s.disabled_reason, true),
+      reqCsvField((s && s.session_dead_fails) || 0, false),
+      reqCsvField(reqCsvTime(s && s.last_err), false),
+      reqCsvField(reqCsvTime(s && s.last_success), false),
+    ].join(','));
+  }
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
@@ -3879,6 +3933,18 @@ if ($('mdBody')) {
 }
 
 // 账号池域分类切换：只重渲染本地副本（不重新拉 /panel/api/accounts）。
+/* 导出状态清单（issue #338）：不含 token，范围 = 当前筛选视图。 */
+if ($('btnAccStateCsv')) $('btnAccStateCsv').onclick = () => {
+  if (!lastVisibleAccounts.length) { toast('当前视图没有可导出的账号', 'err'); return; }
+  mrlDownload('wb2api-account-state-' + mrlStamp() + '.csv', accStateCsvText(lastVisibleAccounts), 'text/csv;charset=utf-8');
+  toast('已导出 ' + lastVisibleAccounts.length + ' 个账号的状态（不含 token）', 'ok');
+};
+if ($('accStateFilter')) {
+  $('accStateFilter').onchange = () => {
+    accStateFilter = $('accStateFilter').value;
+    renderAccounts(lastAccountsList);
+  };
+}
 if ($('accRealmTabs')) $('accRealmTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-realm]');
   if (!b) return;

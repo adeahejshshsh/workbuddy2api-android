@@ -1,6 +1,30 @@
 # 变更记录
 
 ## 未发布
+### 同步上游：账号池按鉴权状态筛选 + 导出状态清单（`70eec8f1` `1b1bcbc5`，#338）
+
+**这一条修的是「数不出来」**：`/healthz` 说 6 个待重登，面板上却数不出 6 个 ——
+因为前端按 `disabled_reason` 的正则分类（`disabledKind`），而 `reauth` 号会落进
+「登录失效」或「已禁用」两个格子。两套判据不同源，数字就对不上。
+
+- **状态下拉**（`accStateFilter`）：取值就是服务端 `auth_state` 枚举，与
+  `reauth_required` 同一判据；数量按**全池**算（筛了国内版也能看到全池有 6 个待重登）。
+- **与 realm/分组是「与」关系**：筛了待重登再筛国内版，看的是国内的待重登。
+- **导出状态清单**（`btnAccStateCsv`）：8 列 CSV，**不含任何 token**，范围 = 当前筛选
+  视图。与「导出账号」（凭证 JSON，含 token）并列 —— 那个换实例，这份派活/对账/钉群里。
+
+**tag 用的是混合方案**（本仓与上游的差异处）：label 优先取 `auth_state`（与 healthz
+同源），取不到时回落 `disabledKind` 的文本分类；**`tone` 与 `disabledAge` 保留** ——
+本仓能显示「上游封禁 · 3 天前」，上游只有 label。逐字照搬上游会让信息量下降。
+
+**本仓适配**：
+- 上游 `btnAccExport` ↔ 本仓 `btnExportAccounts`（改名，不是重构）
+- 测试统一走 `nodeBin`/`nodeCmd`（linker64 中介，直接 exec 会 permission denied）
+- 删掉上游的 `TestAccountsStateFilterRenders`：它在 vm 沙箱跑**整页** renderAccounts，
+  需要把 app.js 引用的每个辅助函数都 stub 出来，本仓比上游多引用企业类型等一串函数。
+  保留 `TestAppJSAccountStateCsv`（CSV 列序/BOM/CRLF/转义）与
+  `TestAppJSAccountStateFilterWiring`（DOM 存在 + 筛选表达式 + tag 同源），两者覆盖同一组契约。
+
 ### 同步上游：超长会话不参与粘性（`5206488f` 的 `max_messages`）
 
 上一批合 MRU 时**刻意剥掉了这部分** —— 它当时与 panel 的 `auto_all` panic 混在一起，
