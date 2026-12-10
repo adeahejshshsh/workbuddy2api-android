@@ -1,6 +1,22 @@
 # 变更记录
 
 ## 未发布
+### 修复：`remarkText` 只有调用没有定义（本仓既有 bug）
+
+`app.js` 里有 **3 处调用** `remarkText`，但**从来没有定义**：
+
+| 调用点 | 上下文 |
+|---|---|
+| 任务分段标题 | `remarkText(segment.uid, segment.accountName)` |
+| 额度扫描行 | `remarkText(s.uid, s.name || s.uid.slice(0, 8))` |
+| 余额曲线 `<title>` | `esc(remarkText(s.uid, ...))` |
+
+一旦这些路径真的执行就是 `ReferenceError` —— 而且**不会在加载时报错**，只在渲染到那一行时炸。
+
+之前的 vm 测试没走到这几条路径，所以一直是绿的。这是在试着把 `remarkOf` 改成「服务端优先」时撞出来的：改动让那些路径被执行到，测试立刻红了。
+
+补上的实现与上游一致（纯文本版：`备注 + ' ' + 名字`），放在 `remarkName` 之前 —— 纯文本上下文（title / toast / confirm / option / textContent）不能塞 HTML。
+
 ### 同步上游：账号池按鉴权状态筛选 + 导出状态清单（`70eec8f1` `1b1bcbc5`，#338）
 
 **这一条修的是「数不出来」**：`/healthz` 说 6 个待重登，面板上却数不出 6 个 ——
