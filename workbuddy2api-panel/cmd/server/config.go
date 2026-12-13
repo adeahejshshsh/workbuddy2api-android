@@ -351,7 +351,7 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与归属头
-		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.11.3 / GL 5.9.4 分发包）。
+		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.12.3 / GL 5.11.7 分发包）。
 		ClientVersion string `json:"client_version"`
 		// ClientVersionGlobal global realm 专用版本段（空 = 内置默认 5.9.4）。
 		// CN 与 intl 是两条独立发版线，单值会让一侧 UA 与真实安装包不符。

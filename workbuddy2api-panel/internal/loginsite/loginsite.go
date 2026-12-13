@@ -43,9 +43,9 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // `workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0` 实测一致）。
 // 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
 const (
-	ClientVersionWorkBuddyCN  = "5.11.3"
+	ClientVersionWorkBuddyCN  = "5.12.3"
 	ClientVersionWorkBuddyGL  = "5.11.7"
-	ClientVersionBuiltinCLICN = "2.176.0"
+	ClientVersionBuiltinCLICN = "2.181.0"
 	ClientVersionBuiltinCLIGL = "2.176.0"
 )
 

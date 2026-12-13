@@ -17,7 +17,7 @@ const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
 	// 白名单头组的 X-IDE-Version），CN 档。
 	//
-	// 数字从哪来：拆 CN 分发包 5.11.3.43806934，package.json version 与
+	// 数字从哪来：拆 CN 分发包 5.12.3（2026-12-12 重采），package.json version 与
 	// cli/product.json genieVersion、resources/install-manifest.json appVersion 三处
 	// 一致；Homebrew workbuddy-cn cask 也是 5.11.3.43806934。旧值 5.5.4 是
 	// 2026-09 那一批抓包时的包版本，与现在的安装包差一个大版本。
@@ -34,16 +34,17 @@ const (
 	// 为什么没退回 5.9.3：5.11.3 这套指纹已用真 CN 号实测通过（warm model rates /
 	// chat 200 / 工具调用 200 / balance_all 200，2026-11-16），而版本号退回会让 UA 与
 	// 分发包脱节——那才是更显眼的指纹。缺的头按 realm 补，比整包退回更接近真实客户端。
-	defaultClientVersion = "5.11.3"
+	defaultClientVersion = "5.12.3"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本，CN 档：取该分发包自带的
-	// @genie/agent-cli（cli/package.json），5.11.3 包带 2.176.0。
+	// @genie/agent-cli（cli/package.json），5.12.3 包带 2.181.0（客户端
+	// resolveBundledCliUserAgent() 原样拼成 `CLI/<ver>`，所以 CLI 段随包走）。
 	//
 	// **随包走，不是一个全局值**：国际分发包最新仍停在 5.9.4（2026-11 Homebrew
 	// workbuddy-ai cask 仍是 5.9.4.42593613，带 2.165.0）。若用一个全局值把 CN 的
 	// 2.176.0 套到 GL 上，UA 会拼成「workbuddy-ai/5.9.4 + CLI/2.176.0」——官方从来
 	// 不发这种组合，等于自造指纹。
 	// config upstream.cli_version 可覆盖（空 = 内置默认）。
-	defaultCliVersion = "2.176.0"
+	defaultCliVersion = "2.181.0"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
