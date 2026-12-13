@@ -132,6 +132,10 @@ type Pool struct {
 	// balanceWindow 窗口用量调度的窗口长度（issue #112）：>0 时按 (账号, 模型) 本窗口
 	// 已花的 token 反比降权；0 = 关停（行为与旧版逐字节一致）。
 	balanceWindow time.Duration
+	// dailyCreditLimit 每账号每日积分预算（SetDailyCreditLimit 注入；0 = 关闭）。
+	// 按账号累计当日 usage.credit（跨模型），到线即把该号排除出选号——上游额度是
+	// 按账号算的，整池闸拦不住「一个号被烧穿、其他号还闲着」。
+	dailyCreditLimit float64
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
@@ -913,6 +917,10 @@ func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
 		p.mu.RUnlock()
 		if same {
 			if updated {
+			// 换上磁盘上更新的令牌（典型为面板重登）⇒ RT 链路重新被证明：撤掉
+			// 「不可续期」与 12153 连坐计数。不清的话重登后的号会一直挂 renew_dead，
+			// 还可能因此被保活排除在外，永远等不到那次能清它的 refresh（issue #370）。
+			p.ClearSessionDead(a.UID)
 				return ReconcileUpdated
 			}
 			return ReconcileUnchanged

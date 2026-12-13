@@ -72,6 +72,9 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 		if p.reserveBlocked(e, p.modelFreeOf(e, ""), false) {
 			continue
 		}
+		if p.dailyCapped(e, now) {
+			continue
+		}
 		if p.inFlightFull(e) {
 			continue
 		}
@@ -108,6 +111,9 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 			continue
 		}
 		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
+			continue
+		}
+		if p.dailyCapped(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -156,6 +162,9 @@ func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
 			continue
 		}
 		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
+			continue
+		}
+		if p.dailyCapped(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {

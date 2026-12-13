@@ -86,6 +86,14 @@ type Status struct {
 	// 运维据此判断「下一个该启用/复活谁」，面板 tooltip 也据此说明「死号里还压着多少」
 	// （见 panel/app.js 的额度 tooltip）。两者都要，故分开。
 	CreditsRaw int64 `json:"credits_raw,omitempty"`
+	// DailyCreditSpent / DailyCreditLimit / DailyCreditCapped 每账号每日积分预算
+	// （config pool.daily_credit_limit）。Spent = 当日累计实扣 usage.credit（跨模型
+	// 求和，CST 自然日切日）；Limit = 配置值（0 = 未启用）；Capped = Limit > 0 且
+	// Spent >= Limit——此时该号不参与选号（粘性路径解绑换号），次日 0 点恢复。
+	// 不加 omitempty：零值也要显式出现，否则消费方分不清「0」与「这个网关没这个功能」。
+	DailyCreditSpent  float64 `json:"daily_credit_spent"`
+	DailyCreditLimit  float64 `json:"daily_credit_limit"`
+	DailyCreditCapped bool    `json:"daily_credit_capped"`
 	// LatencyEWMA 账号级 TTFB 指数加权移动平均（毫秒，仅流式观测；0 = 无样本）。
 	// 选号用它做**乘性**降权（见 latency.go），这里透出来只为排障时能验证
 	// 「慢号是不是真被压权了」。
@@ -101,6 +109,10 @@ type Status struct {
 	// 与 session_dead_fails 的差别是「还有救没救」：那个还能靠重登/重试恢复，
 	// 这个从置位起就只剩 access token 的自然寿命，到期即断服（issue #296）。
 	RenewDead bool `json:"renew_dead,omitempty"`
+	// RenewDeadKind 判死种类（revoked / expired / invalid_grant / 12153 / gateway401 /
+	// unknown，见 upstream.RefreshDeadKind）。运维据此区分「等窗口过了重登就行」与
+	// 「这个号彻底废了」（issue #370）。
+	RenewDeadKind string `json:"renew_dead_kind,omitempty"`
 	// AccessExpires access token 到期时刻（零值 = 未知）。RenewDead 时它就是断服时刻，
 	// 面板据此倒计时——「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种决策。
 	AccessExpires time.Time `json:"access_expires,omitempty"`
@@ -281,6 +293,12 @@ type entry struct {
 	a            *auth.Auth
 	credits      int64
 	creditsTotal int64 // 积分总额度（UserResource 聚合；0 = 未知）
+	// dailySpent / dailyDay 账号当日累计实扣积分（跨模型求和）与该计数所属的上游
+	// 自然日（cst.Day，形如 2026-12-09）。只有 NoteModelCost 写（持 p.mu），读侧
+	// 只比较日期字符串——跨天就当 0，不在这里做清零写操作。持久化
+	// （stateAccount.DailyCreditSpent/Day）：重启后当天已用不归零，否则重启即绕过预算。
+	dailySpent float64
+	dailyDay   string
 	// creditsKnown 余额是否**曾经被权威接口确认过**（审查 C5-10）。
 	//
 	// reserveBlocked 原先用 `creditsTotal > 0` 当「余额已知」的代理判据，于是
@@ -392,6 +410,10 @@ type entry struct {
 	// 再也续不上」——access token 到期即断服，期间没有任何自动续期路径（issue #296）。
 	// 运行态不持久化：重启后下一轮余额刷新（5m）会重新置位，为此改 state 结构不值。
 	renewDead bool
+	// renewDeadKind 判死的种类（upstream.RefreshDeadKind：revoked / expired /
+	// invalid_grant / 12153 / gateway401 / unknown）。运维据此区分「等窗口过了重登就行」
+	// 与「这个号彻底废了」（issue #370）。与 renewDead 同生命周期（均为运行态）。
+	renewDeadKind string
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
@@ -691,6 +713,10 @@ type stateAccount struct {
 	// CreditsKnown 余额是否曾被权威接口确认过（审查 C5-10）。omitempty + 恢复侧
 	// 「false 时回落 credits_total > 0」保证旧 state.json 逐字节兼容。
 	CreditsKnown bool   `json:"credits_known,omitempty"`
+	// DailyCreditSpent / DailyCreditDay 当日累计实扣积分与所属自然日（见 entry.dailySpent）。
+	// 只落当天，跨天的旧账不写不恢复——重启不该把昨天的用量带进今天。
+	DailyCreditSpent float64 `json:"daily_credit_spent,omitempty"`
+	DailyCreditDay   string  `json:"daily_credit_day,omitempty"`
 	Remark       string `json:"remark,omitempty"` // 运维备注（上游 PR #178）
 	Group        string `json:"group,omitempty"`  // 运维分组标签（issue #159）
 	// ModelRules 该账号挂的模型规则 id（持久化；规则本体在 stateFile.ModelRules）。

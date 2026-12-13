@@ -300,6 +300,8 @@ func (p *Pool) WindowProbeBlocked(uid, model string) string {
 		return "账号已暂停"
 	case p.reserveBlocked(e, p.modelFreeOf(e, model), false):
 		return "余额触及保留积分"
+	case p.dailyCapped(e, time.Now()):
+		return "当日积分预算已用完（次日 0 点恢复）"
 	case p.floorBlockedForRealmModel(e, model, e.a.Realm(), time.Now()):
 		return "余额低于积分保底且模型收费"
 	case p.exclusiveBlockedForRealmModel(e, model, e.a.Realm()):

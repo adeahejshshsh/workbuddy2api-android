@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/cst"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 )
 
@@ -269,6 +270,11 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			softStreak:               s.SoftStreak,
 			sessionDeadFails:         s.SessionDeadFails,
 			consecutiveFails:         s.ConsecutiveFails,
+		}
+		// 每账号每日积分预算：只恢复「当日」的计数；跨天的旧账丢弃。
+		if s.DailyCreditDay == cst.Day(now) && s.DailyCreditSpent > 0 {
+			e.dailyDay = s.DailyCreditDay
+			e.dailySpent = s.DailyCreditSpent
 		}
 		// 负余额钳 0（审查 C5-52）：SetCredits / SetCreditsDetailed 两个写入口都钳 0，
 		// 唯独恢复路径直接 `credits: s.Credits` —— 脏文件/手改/旧版本写下的负数会
@@ -589,6 +595,11 @@ func stateOf(e *entry, now time.Time) stateAccount {
 		CreditsExpiring:          e.creditsExpiring,
 		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
+	}
+	// 日预算计数：只落当天的数（跨天不落，重启时同口径丢弃）。
+	if e.dailyDay == cst.Day(now) && e.dailySpent > 0 {
+		s.DailyCreditSpent = e.dailySpent
+		s.DailyCreditDay = e.dailyDay
 	}
 	// 账号级冷却字段：仅禁用或仍在冷却时限内落盘（与熔断/降权同款惰性清洗）。
 	// 软冷却按墙钟到期、字段本身不清理，无条件落盘会让过期 reason 在 state.json 里

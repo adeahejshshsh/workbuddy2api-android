@@ -22,13 +22,14 @@ type NoPick struct {
 	InFlightFull int // 在途名额占满（pool.max_in_flight）
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
+	DailyCapped  int // 当日积分预算用完（pool.daily_credit_limit，默认 0 = 关闭）
 	Tried        int // 本次请求已试过（MaxRotate 轮转）
 }
 
 // String 紧凑单行，供日志与 503 的 gateway_hint 直接引用。
 func (n NoPick) String() string {
-	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
-		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
+	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d daily_capped=%d tried=%d",
+		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.DailyCapped, n.Tried)
 }
 
 // NoPickForRealm 复刻 pick 的排除顺序给账号归类。tried 为 nil 时不计轮转。
@@ -61,6 +62,9 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.InFlightFull++
 		case p.reserveBlocked(e, p.modelFreeOf(e, model), false):
 			n.Reserve++
+		case p.dailyCapped(e, now):
+			// 满额不是冷却：混进 Cooling 会让运维按「号挂了」去查（同 RulesBlocked 口径）。
+			n.DailyCapped++
 		case model != "" && e.blockedByRules(model):
 			// 规则拒绝不是冷却：混进 Cooling 会让「我把这个模型拉黑了」显示成「号全挂了」（issue #304）。
 			n.RulesBlocked++

@@ -604,6 +604,12 @@ type Config struct {
 		// BalanceWindow 窗口用量调度窗口（issue #112）：>0 时按 (账号, 模型) 本窗口
 		// 已花的 token 反比降权，把热点号打散；"0" 关停（行为同旧版）。缺省 1h。
 		BalanceWindow string `json:"balance_window"`
+		// DailyCreditLimit 每账号每日积分预算：单账号当日累计实扣 usage.credit（跨模型
+		// 求和）达到该值后不再被选号，粘性路径同样拒绝（handler 解绑后走普通轮换），
+		// 次日 0 点（CST，见 internal/cst）自动恢复。0 = 关闭（默认，行为与引入前一致）。
+		// 与 budget.daily_credit_limit 的分工：那是整池闸，这是单账号闸；两者都开时
+		// 谁先到顶谁生效。float64：上游 credit 是小数，10 次 0.1 级扣费要能累加。
+		DailyCreditLimit float64 `json:"daily_credit_limit"`
 		// ModelFallback 模型降级路由表：key = 客户端请求的模型（裸名），
 		// value = 该模型被 6004 模型级限流时改用的等价模型。
 		// 例：{"deepseek-v4.1-flash": "deepseek-v4-flash"}。
@@ -1483,6 +1489,11 @@ func (c *Config) normalize() error {
 	c.Pool.SelectionStrategy = normalizeSelectionStrategy(c.Pool.SelectionStrategy)
 	if c.Pool.CreditFloorMaxRate < 0 {
 		c.Pool.CreditFloorMaxRate = 0
+	}
+	// 每账号每日积分预算：0 = 关闭（默认），负值钳 0（老配置误写不炸启动）。
+	// 不设非零默认是有意的——钱相关开关，升级不该静默开始拒流。
+	if c.Pool.DailyCreditLimit < 0 {
+		c.Pool.DailyCreditLimit = 0
 	}
 	// 保留积分（issue #147 同族）：nil = 未配置 → 默认 10；显式 0 = 关闭。
 	switch {

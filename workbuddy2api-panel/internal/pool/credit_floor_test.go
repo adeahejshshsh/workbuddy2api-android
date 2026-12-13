@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/cst"
 )
 
 // TestCreditFloorBlocksPaidBelowFloor 触底号被拦在 tier 2 之外：
@@ -383,5 +384,119 @@ func TestCreditFloorStickyBlockedByCatalogRate(t *testing.T) {
 	p.SetCredits("poor", 500, 0)
 	if a := p.PickByUIDForModel("poor", "kimi-k3-1"); a == nil {
 		t.Fatal("回血越过 floor 后粘性号应恢复可选，got nil")
+	}
+}
+
+// 每账号每日积分预算（pool.daily_credit_limit）测试。与 credit_floor 同属选号硬闸，
+// 共用同一份测试文件。
+
+// TestDailyCreditLimitDefaultOff 0 = 关闭：烧再多也不影响选号（零回归）。
+func TestDailyCreditLimitDefaultOff(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	p.SetRandomSource(func(n int64) int64 { return 0 })
+	p.Add(&auth.Auth{UID: "solo"})
+	p.SetCredits("solo", 1_000_000, 1_000_000)
+	p.NoteModelCost("solo", "m1", 500, 1000)
+	if a := p.PickExcludingForModel(nil, "m1"); a == nil || a.UID != "solo" {
+		t.Fatalf("daily_credit_limit=0（关闭）时不该因日耗排除账号，got %v", a)
+	}
+}
+
+// TestDailyCreditLimitBlocksSpentAccount 单账号到线即退出选号，其他号照常接单。
+// 判据与上游一致：spent >= limit（等于上限也算满）。
+func TestDailyCreditLimitBlocksSpentAccount(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	p.SetDailyCreditLimit(10)
+	p.SetRandomSource(func(n int64) int64 { return 0 })
+	p.Add(&auth.Auth{UID: "capped"})
+	p.Add(&auth.Auth{UID: "fresh"})
+	p.SetCredits("capped", 1_000_000, 1_000_000)
+	p.SetCredits("fresh", 1_000_000, 1_000_000)
+	p.NoteModelCost("capped", "m1", 10, 1000) // 正好到线
+	p.NoteModelCost("fresh", "m1", 1, 1000)
+	for i := 0; i < 30; i++ {
+		a := p.PickExcludingForModel(nil, "m1")
+		if a == nil {
+			t.Fatalf("第 %d 次选号返回 nil，want fresh（capped 满额应让位）", i)
+		}
+		if a.UID != "fresh" {
+			t.Fatalf("第 %d 次选中 %s，want fresh（capped 已到当日上限）", i, a.UID)
+		}
+	}
+}
+
+// TestDailyCreditLimitCountsTokenlessSpend 3D 按次计费（tokens=0）没有 token 观测，
+// 也必须计入日预算——否则满额判定漏掉整条计费线。
+func TestDailyCreditLimitCountsTokenlessSpend(t *testing.T) {
+	p := New("")
+	p.SetDailyCreditLimit(5)
+	p.Add(&auth.Auth{UID: "solo"})
+	p.SetCredits("solo", 1_000_000, 1_000_000)
+	p.NoteModelCost("solo", "m1", 5, 0)
+	if a := p.PickExcludingForModel(nil, "m1"); a != nil {
+		t.Fatalf("tokens=0 的实扣应计入日预算，got %s", a.UID)
+	}
+}
+
+// TestDailyCreditStatusFields 三个字段要透出给面板：未启用时也要显式是 0。
+func TestDailyCreditStatusFields(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCredits("u1", 1_000_000, 1_000_000)
+	st := p.List()[0]
+	if st.DailyCreditLimit != 0 || st.DailyCreditSpent != 0 || st.DailyCreditCapped {
+		t.Fatalf("未启用预算时应全零，got limit=%v spent=%v capped=%v", st.DailyCreditLimit, st.DailyCreditSpent, st.DailyCreditCapped)
+	}
+	p.SetDailyCreditLimit(4)
+	p.NoteModelCost("u1", "m1", 4, 1000)
+	st = p.List()[0]
+	if st.DailyCreditLimit != 4 || st.DailyCreditSpent != 4 || !st.DailyCreditCapped {
+		t.Fatalf("到线后应 capped，got limit=%v spent=%v capped=%v", st.DailyCreditLimit, st.DailyCreditSpent, st.DailyCreditCapped)
+	}
+	if p.ServableNow() {
+		t.Fatal("满额号不该算可服务（/healthz 会误报 200）")
+	}
+	if n := p.NoPickForRealm("m1", "", nil); n.DailyCapped != 1 {
+		t.Fatalf("NoPick.DailyCapped=%d want 1（满额不该混进 cooling）", n.DailyCapped)
+	}
+}
+
+// TestDailyCreditPersistsSameDay 当日计数落盘并在同一天恢复（重启不归零）；
+// 跨天的旧账不恢复，否则重启即把昨天的用量带进今天。
+func TestDailyCreditPersistsSameDay(t *testing.T) {
+	now := time.Now()
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.NoteModelCost("u1", "m1", 3, 1000)
+	p.mu.Lock()
+	e := p.byUID["u1"]
+	if e.dailyDay != cst.Day(now) {
+		p.mu.Unlock()
+		t.Fatalf("dailyDay=%q want %q", e.dailyDay, cst.Day(now))
+	}
+	s := stateOf(e, now)
+	p.mu.Unlock()
+	if s.DailyCreditSpent != 3 || s.DailyCreditDay == "" {
+		t.Fatalf("stateOf 未落当日计数: spent=%v day=%q", s.DailyCreditSpent, s.DailyCreditDay)
+	}
+	q := New("")
+	q.applyAccountsLocked(map[string]stateAccount{"u1": s})
+	q.mu.RLock()
+	got := q.byUID["u1"].dailySpentOn(cst.Day(now))
+	q.mu.RUnlock()
+	if got != 3 {
+		t.Fatalf("同一天恢复后 dailySpent=%v want 3", got)
+	}
+	// 昨天：不恢复。
+	s.DailyCreditDay = cst.Day(now.Add(-24 * time.Hour))
+	r := New("")
+	r.applyAccountsLocked(map[string]stateAccount{"u1": s})
+	r.mu.RLock()
+	got = r.byUID["u1"].dailySpentOn(cst.Day(now))
+	r.mu.RUnlock()
+	if got != 0 {
+		t.Fatalf("跨天旧账应丢弃，got %v", got)
 	}
 }

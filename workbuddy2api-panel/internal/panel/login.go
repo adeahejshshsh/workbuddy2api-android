@@ -683,6 +683,10 @@ func (p *Panel) saveLoginAuth(a *auth.Auth) (isNew bool, err error) {
 		return false, err
 	}
 	p.cfg.Pool.Add(a)
+	// 登录成功本身就是「RT 链路重新被证明」：撤掉重登前挂上的不可续期标记与 12153
+	// 连坐计数。Add 对已在池的号是原地复用旧 entry，不撤的话面板会一直显示
+	// 「不可续期」，甚至因此被保活排除在外，永远等不到能清它的那次 refresh（issue #370）。
+	p.cfg.Pool.ClearSessionDead(a.UID)
 	return isNew, nil
 }
 

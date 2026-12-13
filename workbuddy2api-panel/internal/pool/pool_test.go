@@ -2067,7 +2067,7 @@ func TestStatusExposesRenewDead(t *testing.T) {
 	if st, _ := p.Status("u1"); st.RenewDead {
 		t.Fatal("未标记前不该是 renew_dead")
 	}
-	p.MarkRenewDead("u1")
+	p.MarkRenewDead("u1", "revoked")
 	st, ok := p.Status("u1")
 	if !ok || !st.RenewDead {
 		t.Fatalf("MarkRenewDead 后 RenewDead=%v want true", st.RenewDead)
