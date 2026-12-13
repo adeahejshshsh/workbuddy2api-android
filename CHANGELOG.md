@@ -2,6 +2,32 @@
 
 ## 未发布
 
+### 同步上游：导入接受单键静态 API Key、备注随备份走（`4ba936cb` 的前半）
+
+**单键静态 Key 能导入了**：BuddyRelay 一类导出把 `ck_`/`pt_` 开头的静态 Key 放在单独的
+`token` 键里，没有 `refresh_token`、通常也没有 `uid`。此前导入的必填判据是
+`uid && access_token && refresh_token` 三条齐备，这类文件整批落 skipped。
+
+- 判据改成「有 `access_token` 且（有 `refresh_token` 或 它是静态 Key）」，前缀集合复用
+  `auth.IsAPIKey`，不在 panel 再写一遍。
+- uid 缺省时按 `addAPIKey` 同一口径从 key 派生 `apikey-<id>`（`resolveAPIKeyUID`，同包）。
+- **静态 Key 不参与覆盖求证**：它没有 RT 可轮换，`VerifySessionByRefresh` 只会给
+  inconclusive，反而把同一份导出再导一次卡成 skipped。
+- 普通 OAuth access token 单独出现（有 at 无 rt）**仍然拒掉** —— 无法刷新，导进来就是
+  一个很快会死的号。
+
+**备注随备份走**（`remark` / `note` 两个键同义，后者是 workbuddy-switch 备份的写法）：
+
+- 备份带备注 → 写回 `Pool.SetRemark`；
+- 备份没带备注 → **绝不清空本地**（覆盖导入换的是凭证，不是运维写的备注）。
+
+**没跟的部分**：同一条 PR 里的「CN 签到活动结束后不再写」依赖「先查活动状态再决定签不签」
+这条前置路径，本仓 `checkinOne` 目前没有这次预查（只有签到本身 + 幂等错误兜底）。要跟这条
+得先引入 `GetCheckinActivityStatus` 预查，属于独立改动，没夹在本批里。
+
+测试 4 条（remark 写回 / note 同义且不覆盖本地 / 静态 Key 导入并派生 uid / OAuth 无 RT 仍拒），
+其中「写回备注」**变异验证过**（删掉 `SetRemark` → 用例红）。
+
 ### 同步上游：账号显示名收成「备注 → 昵称 → 兜底」三档（`0d040ef7`）
 
 同一个号在不同页面显示不同名字，是三十多个调用点**各自拼一份兜底**造成的：`uid.slice(0,8)`、

@@ -52,6 +52,13 @@ type cockpitAccount struct {
 	// Type 上游 account.type（personal / ultimate / exclusive）。企业版判定的权威判据：
 	// 只看 enterpriseId 会把「带企业 ID 的个人号」判成企业版（签到/成长任务被门控）。
 	Type string `json:"type"`
+	// Remark/Note 账号备注（上游 #373）。本仓导出用 remark；workbuddy-switch 的备份用
+	// note（其 export_import.rs 把 note 当本地展示字段合并），两个键当同一语义收。
+	Remark string `json:"remark"`
+	Note   string `json:"note"`
+	// Token 是 BuddyRelay 一类导出把静态 API Key（ck_/pt_）放在单键里的写法：
+	// 没有 refresh_token、通常也没有 uid。只在静态 Key 兜底分支使用。
+	Token string `json:"token"`
 }
 
 // postImportActivate 导入后的后置动作（异步执行，bug #23）：注册激活 / 领 trial /
@@ -216,6 +223,10 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		}
 		p.reloadMu.Unlock()
 		p.cfg.Pool.Revive(ia.uid)
+		// 备注只从备份写回、且仅在备份带了备注时（upsert 保留本地 entry，不清本地备注）。
+		if ia.remark != "" {
+			p.cfg.Pool.SetRemark(ia.uid, ia.remark)
+		}
 		imported++
 		postImport(ia)
 	}
@@ -223,7 +234,30 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		uid := strings.TrimSpace(acc.UID)
 		at := strings.TrimSpace(acc.AccessToken)
 		rt := strings.TrimSpace(acc.RefreshToken)
-		if uid == "" || at == "" || rt == "" {
+		// 静态 API Key（ck_/pt_，上游 #373）没有 refresh token、也没有 OAuth 身份：
+		// uid 缺省时按 addAPIKey 同一口径从 key 派生（resolveAPIKeyUID，同包）。
+		// 判据复用 auth.IsAPIKey，避免前缀集合在 panel 与 auth 两处各写一遍。
+		// 普通 OAuth access token 单独出现（有 at 无 rt）无法刷新，仍按缺字段拒掉。
+		staticKey := false
+		if at == "" {
+			skipped++
+			errs = append(errs, fmt.Sprintf("missing required fields (id=%s)", acc.ID))
+			continue
+		}
+		if rt == "" {
+			if !(&auth.Auth{AccessToken: at}).IsAPIKey() {
+				skipped++
+				errs = append(errs, fmt.Sprintf("missing required fields (id=%s)", acc.ID))
+				continue
+			}
+			derived, err := resolveAPIKeyUID(uid, at)
+			if err != nil {
+				skipped++
+				errs = append(errs, fmt.Sprintf("uid=%s: %v (id=%s)", uid, err, acc.ID))
+				continue
+			}
+			uid, staticKey = derived, true
+		} else if uid == "" {
 			skipped++
 			errs = append(errs, fmt.Sprintf("missing required fields (id=%s)", acc.ID))
 			continue
@@ -310,8 +344,12 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		// upstream.VerifyVerdict：alive 才覆盖；dead（上游明确拒绝）与 inconclusive
 		// （网络/5xx/429 没判词）都保留原凭据 —— 主动销毁时没有判词就不能动手。
 		// 顺带：alive 分支里 a 已被 refresh 轮换过 RT，下面落盘存的就是新值。
-		ia := importAcct{a: a, uid: uid, realm: realm}
-		if existing := p.cfg.Pool.AuthByUID(uid); existing != nil && p.cfg.Upstream != nil {
+		// 备注只从备份写回、且仅在备份带了备注时：同 uid 覆盖时 upsertLocked 只换凭证、
+		// 保留 entry，本地备注/分组原样在；备份里没备注就绝不能把本地清空。
+		ia := importAcct{a: a, uid: uid, realm: realm, remark: firstNonEmpty(acc.Remark, acc.Note)}
+		// 静态 Key 不参与覆盖求证：它没有 refresh token 可轮换，VerifySessionByRefresh
+		// 只会给「没有判词」（inconclusive），反而把同一份导出再导一次卡成 skipped。
+		if existing := p.cfg.Pool.AuthByUID(uid); existing != nil && p.cfg.Upstream != nil && !staticKey {
 			// 覆盖要先求证，统一在循环后有界并发地做（见 verifyImportOverwrites）：
 			// 串行时几百个已有号每个都要等一次最长 30s 的 refresh。
 			toVerify = append(toVerify, ia)
@@ -643,6 +681,17 @@ func decodeImportItem(raw json.RawMessage) (cockpitAccount, error) {
 	if _, ok := probe["accessToken"]; ok {
 		return decodeNativeAuth(raw)
 	}
+	// 单键 token（BuddyRelay 等）也当原生形解：decodeNativeAuth 的扁平字段里没有
+	// token 键，靠下面 cockpit 解码的 Token 字段 + 主循环的静态 Key 判据兜住。
+	if _, ok := probe["token"]; ok {
+		if _, ok2 := probe["access_token"]; !ok2 {
+			var tk cockpitAccount
+			if err := json.Unmarshal(raw, &tk); err == nil && strings.TrimSpace(tk.Token) != "" {
+				tk.AccessToken = strings.TrimSpace(tk.Token) // 交给主循环的静态 Key 判据
+				return tk, nil
+			}
+		}
+	}
 
 	var c cockpitAccount
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -727,9 +776,10 @@ func validImportUID(uid string) bool {
 
 // importAcct 一个通过本地校验、待落盘的导入账号。
 type importAcct struct {
-	a     *auth.Auth
-	uid   string
-	realm string
+	a      *auth.Auth
+	uid    string
+	realm  string
+	remark string // 备份里的备注（空 = 备份没带，不动本地）
 }
 
 // importVerifyConcurrency 覆盖前求证（每号一次 refresh）的并发上限：串行时几百个已有号要等几十分钟，
