@@ -3741,10 +3741,11 @@ function usPct(part, total) {
 
 /* usRow 生成一行。mid 是插在「名称」之后、请求数之前的额外单元格（如「域」列）。
    withPerf 控制延迟/速率两列；列开关显式传入，避免调用方改动后与表头错列。 */
-function usRow(name, sub, a, mid, withPerf) {
+function usRow(name, sub, a, mid, withPerf, nameHtml) {
+  // nameHtml 是**已转义**的 HTML（remarkNameWithUID 的输出）；缺省时退回 esc(name)。
   return '<tr>' +
     '<td class="mark" aria-hidden="true"></td>' +
-    '<td>' + esc(name) + (sub ? '<div class="note">' + esc(sub) + '</div>' : '') + '</td>' +
+    '<td>' + (nameHtml || esc(name)) + (sub ? '<div class="note">' + esc(sub) + '</div>' : '') + '</td>' +
     (mid || '') +
     '<td class="num">' + fmtTok(a.requests) + '</td>' +
     '<td class="num">' + (a.errors ? '<span style="color:var(--warn)">' + fmtTok(a.errors) + '</span>' : '—') + '</td>' +
@@ -3812,13 +3813,18 @@ function renderUsageDim() {
     realm: (d.by_realm || []).length,
   });
   $('usDimHead').innerHTML = usDimHead(usDim);
-  $('usDimBody').innerHTML = rows.map(x =>
-    usRow(usDim === 'account' ? String(x.key || '').slice(0, 8) : x.key,
-      usDim === 'account' ? (x.extra || '') : '',
+  $('usDimBody').innerHTML = rows.map(x => {
+    const isAcct = usDim === 'account';
+    const uid8 = String(x.key || '').slice(0, 8);
+    // 账号行：主文本「备注 / 昵称 / uid8」三档回落，另挂 uid8 虚体保证能定位；
+    // 副行只在有备注时放昵称——没备注时主文本已经是昵称，副行再写一遍是重复。
+    return usRow(isAcct ? uid8 : x.key,
+      isAcct ? (remarkOf(x.key) ? (x.extra || '') : '') : '',
       x,
-      usDim === 'account' ? '<td class="num">' + esc(x.realm || '') + '</td>' : '',
-      m.withPerf)
-  ).join('') || '<tr><td colspan="' + m.span + '" class="empty">暂无数据</td></tr>';
+      isAcct ? '<td class="num">' + esc(x.realm || '') + '</td>' : '',
+      m.withPerf,
+      isAcct ? remarkNameWithUID(x.key, esc(uid8)) : '');
+  }).join('') || '<tr><td colspan="' + m.span + '" class="empty">暂无数据</td></tr>';
   $('usDimNote').textContent = rows.length + ' 行 · 请求数含失败尝试';
 }
 
@@ -5996,10 +6002,21 @@ function remarkKey(uid) { return String(uid == null ? '' : uid).slice(0, 8); }
    服务端 remark（Pool.SetRemark，PR #178 起的字段）是权威源 —— 换设备/换浏览器还在，
    别人也看得到。localStorage 那份是历史包袱：早先只存在本机，留着当回落，
    让用户已有的本地备注不至于一夜消失。 */
+// 账号记录（服务端 overview 快照里的一条），按完整 uid 精确匹配；查不到返回 null。
+function accountOf(uid) {
+  const u = String(uid == null ? '' : uid);
+  if (!u) return null;
+  return ((overviewData && overviewData.accounts) || []).find(s => String(s.uid || '') === u) || null;
+}
+// 昵称（auth 文件里的 account.nickname，服务端经 overview 下发）；空 = 上游没给。
+function nicknameOf(uid) {
+  const acc = accountOf(uid);
+  return acc ? String(acc.nickname || '').trim() : '';
+}
 function remarkOf(uid) {
   const u = String(uid == null ? '' : uid);
   if (!u) return '';
-  const acc = ((overviewData && overviewData.accounts) || []).find(s => s.uid === u);
+  const acc = accountOf(u);
   if (acc && acc.remark) return String(acc.remark);
   const k = remarkKey(u);
   return k ? String(remarksAll()[k] || '') : '';
@@ -6011,10 +6028,24 @@ function remarkText(uid, name) {
   const r = remarkOf(uid);
   return r ? r + ' ' + name : name;
 }
-/* nameHtml 必须是已转义的 HTML；有备注时返回「备注 + 原标识（浅色虚体）」 */
+/* 显示名的判定顺序是「备注 → 昵称 → 调用点自己拼的兜底」，判定收在这里。
+   为什么收进来：账号名此前由三十多个调用点各拼一份（uid8 / '未命名' / uid / "昵称 uid8"），
+   同一个账号在不同页面显示不同名字，没写备注的账号尤其明显 —— 备注只在有备注的号上生效，
+   没备注的号各页面显示的是各自的兜底值。
+   nameHtml 必须是已转义的 HTML。有备注时返回「备注 + 原标识（浅色虚体）」；
+   没备注但有昵称时直接用昵称（不再让各页面各拼各的）。 */
 function remarkName(uid, nameHtml) {
   const r = remarkOf(uid);
-  return r ? esc(r) + '<span class="rm-ghost">' + nameHtml + '</span>' : nameHtml;
+  if (r) return esc(r) + '<span class="rm-ghost">' + nameHtml + '</span>';
+  const nick = nicknameOf(uid);
+  return nick ? esc(nick) : nameHtml;
+}
+/* 只有一列账号标识的表（限流明细 / 额度扫描 / 用量按账号）要同时看到昵称和 uid，
+   否则昵称顶掉 uid 之后定位不到是哪个号。 */
+function remarkNameWithUID(uid, uidHtml) {
+  if (remarkOf(uid)) return remarkName(uid, uidHtml);
+  const nick = nicknameOf(uid);
+  return nick ? esc(nick) + '<span class="rm-ghost">' + uidHtml + '</span>' : uidHtml;
 }
 // 返回是否真的落盘：localStorage 在隐私模式/配额满时会抛，吞掉就等于「界面说保存了、
 // 刷新后全没了」。调用方必须把 false 报出去。
