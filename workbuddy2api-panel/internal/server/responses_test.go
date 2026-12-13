@@ -750,6 +750,96 @@ func TestUsageCacheFields(t *testing.T) {
 	}
 }
 
+// TestConvertUsageNullCacheAndReasoning 上游 details 里的缓存/思考字段可能是
+// JSON null（键存在、值为 nil）。旧实现 `if c, ok := d["cached_tokens"]` 在值为
+// nil 时 ok 仍为 true，把 null 原样下发；Codex 以 i64 反序列化
+// response.completed 时整轮断流（invalid type: null, expected i64）。
+// 这里同时锁住：null/缺键不下发、显式 0 保留、details 两个对象恒在、
+// reasoning_tokens 补齐。
+func TestConvertUsageNullCacheAndReasoning(t *testing.T) {
+	got := convertUsage(map[string]any{
+		"prompt_tokens":             float64(100),
+		"completion_tokens":         float64(20),
+		"total_tokens":              float64(120),
+		"prompt_tokens_details":     map[string]any{"cached_tokens": nil},
+		"completion_tokens_details": map[string]any{"reasoning_tokens": float64(7)},
+	})
+	in, _ := got["input_tokens_details"].(map[string]any)
+	if in == nil {
+		t.Fatalf("input_tokens_details 缺失: %v", got)
+	}
+	if _, ok := in["cached_tokens"]; ok {
+		t.Fatalf("null cached_tokens 不该下发: %v", in)
+	}
+	outDetails, _ := got["output_tokens_details"].(map[string]any)
+	if outDetails == nil || outDetails["reasoning_tokens"] != float64(7) {
+		t.Fatalf("output_tokens_details=%v want reasoning_tokens 7", outDetails)
+	}
+	if b, err := json.Marshal(got); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(b), `"cached_tokens":null`) {
+		t.Fatalf("usage 里仍有 null 缓存字段: %s", b)
+	}
+
+	// 显式 0 是「量过的未命中」，与「不知道」不是一回事，必须保留。
+	got = convertUsage(map[string]any{
+		"prompt_tokens_details": map[string]any{"cached_tokens": float64(0)},
+	})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	if in == nil || in["cached_tokens"] != float64(0) {
+		t.Fatalf("显式 0 被吞: %v", got)
+	}
+
+	// 上游只给平铺别名时也要取到命中数。
+	got = convertUsage(map[string]any{"prompt_cache_hit_tokens": float64(8960)})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	if in == nil || in["cached_tokens"] != float64(8960) {
+		t.Fatalf("别名回退失败: %v", got)
+	}
+
+	// 完全没有 details：两个 details 对象仍须存在，缓存键不出现，
+	// reasoning_tokens 落 0；缺思考数时不能把 0 当「读过上游」的证据写回缓存。
+	got = convertUsage(map[string]any{"prompt_tokens": float64(1)})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	outDetails, _ = got["output_tokens_details"].(map[string]any)
+	if in == nil || outDetails == nil || outDetails["reasoning_tokens"] != float64(0) {
+		t.Fatalf("details 未补齐: %v", got)
+	}
+	if _, ok := in["cached_tokens"]; ok {
+		t.Fatalf("未知缓存不该补 0: %v", in)
+	}
+
+	// 端到端：非流式出口 chatCompletionToResponse 走同一 convertUsage。
+	obj := map[string]any{
+		"id":      "chatcmpl-nullcache",
+		"model":   "m",
+		"created": float64(1),
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": "hi"},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{
+			"prompt_tokens":         float64(10),
+			"completion_tokens":     float64(2),
+			"prompt_tokens_details": map[string]any{"cached_tokens": nil},
+		},
+	}
+	resp := chatCompletionToResponse(obj, nil)
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"cached_tokens":null`) {
+		t.Fatalf("response 序列化里仍有 null 缓存字段: %s", b)
+	}
+	// 顶层 token 字段保留原值类型（int 造 usage 时仍是 int）。
+	typed := convertUsage(map[string]any{"prompt_tokens": 1})
+	if typed["input_tokens"] != 1 {
+		t.Fatalf("prompt_tokens 原值类型被改: %#v", typed["input_tokens"])
+	}
+}
+
 // commitTrackingWriter 模拟 net/http 的响应提交语义：Write/Flush 在未提交时
 // 隐式 WriteHeader(200)；提交后的重复 WriteHeader 计数（= 线上那条
 // "superfluous response.WriteHeader call" 警告的来源）。
