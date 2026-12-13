@@ -1833,6 +1833,9 @@ body.veil-open { overflow: hidden; }
               <label class="fld"><span class="lb">保留积分</span>
                 <input name="reserve_credits" type="number" min="0" placeholder="10">
                 <span class="hint">余额 ≤ 该值即停止接单（仍在池里照常签到，充值自动恢复）；留空 = 10，0 = 关闭</span></label>
+              <label class="fld"><span class="lb">保留积分软线</span>
+                <input name="reserve_credits_soft" type="number" min="0" placeholder="0">
+                <span class="hint">余额跌破此值只停<b>新会话</b>，已绑定的会话继续烧到「保留积分」才换号（0 = 关闭）。上游缓存按账号算，临界点换号等于整段前缀重算</span></label>
               <label class="fld"><span class="lb">快过期路由窗口</span>
                 <input name="expiring_soon" placeholder="168h">
                 <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>

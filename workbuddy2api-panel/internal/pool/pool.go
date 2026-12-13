@@ -111,6 +111,11 @@ type Pool struct {
 	// <= 该值的账号停止接单（仍在池中、照常签到/旅行，充值后自动恢复）。
 	// 上游余额耗尽会发提醒短信，设阈值即避免被用到 0。免费模型不受限（见 modelFreeOf）。
 	reserveCredits int64
+	// reserveCreditsSoft 「不接新会话」的软线（SetReserveCreditsSoft 注入；0 = 关闭）。
+	// 配了且高于硬线时：余额跌破软线只停新会话，已经绑定在这个号上的会话继续烧到
+	// 硬线 reserveCredits 才换号。上游前缀缓存是账号级的，一跌破就换号等于整段前缀
+	// 重算——几十万 token 的会话每切一次都是全量 miss，比在临界点换号更贵（上游 #102）。
+	reserveCreditsSoft int64
 	// reserveByRealm 按域覆盖 reserveCredits（issue #147；键 "cn"/"global"）。
 	// nil/空表 = 全部回落全局阈值。
 	reserveByRealm map[string]int64
@@ -389,6 +394,29 @@ func (p *Pool) SetReserveCredits(v int64) {
 		v = 0
 	}
 	p.reserveCredits = v
+}
+
+// SetReserveCreditsSoft 注入「保留积分软线」：只拦新会话，已绑定在该号上的会话烧到
+// 硬线 reserveCredits 才让路（上游 #102；0 = 关闭，行为与旧版一致）。
+func (p *Pool) SetReserveCreditsSoft(v int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v < 0 {
+		return
+	}
+	p.reserveCreditsSoft = v
+}
+
+// reserveSoftThresholdFor 报告「还接不接新会话」的阈值（调用方须持锁）。
+//
+// 本仓没有上游 #68 的 reserve_credits_by_uid 账号级覆盖，所以只剩一条规则：
+// 软线**配得比硬线高**才生效；配得更低时两者都不该放宽，仍按硬线判。
+func (p *Pool) reserveSoftThresholdFor(e *entry) int64 {
+	hard := p.reserveThreshold(e.a.Realm())
+	if p.reserveCreditsSoft > hard {
+		return p.reserveCreditsSoft
+	}
+	return hard
 }
 
 // SetModelQuotaSkipPercent 注入「模型 24h 窗口额度已用百分比」阈值（main 从 config 注入）。

@@ -59,7 +59,7 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.Paused++
 		case p.inFlightFull(e):
 			n.InFlightFull++
-		case p.reserveBlocked(e, p.modelFreeOf(e, model)):
+		case p.reserveBlocked(e, p.modelFreeOf(e, model), false):
 			n.Reserve++
 		case model != "" && e.blockedByRules(model):
 			// 规则拒绝不是冷却：混进 Cooling 会让「我把这个模型拉黑了」显示成「号全挂了」（issue #304）。

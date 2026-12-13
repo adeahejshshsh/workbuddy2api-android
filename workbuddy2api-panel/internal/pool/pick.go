@@ -107,7 +107,7 @@ func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string, reserve
 		if floorBlocked(e) {
 			continue // 积分保底：触底号不接实测收费模型（tier 0/1 不受限）
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, reqModel)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, reqModel), false) {
 			continue // 保留积分：余额已知且 <= 阈值 → 停单（免费模型豁免）
 		}
 		if p.inFlightFull(e) {
@@ -684,7 +684,7 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 			// → RefreshToken 报 no refreshToken → 熔断+轮转，整池 503。
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			// 保留积分停牌：兜底是**最后一道**选号路径。健康候选被 reserve 全拦净后
 			// cands 为空会走到这里，兜底若不看 reserve 就会把刚停牌的号捞回来继续接付费
 			// 模型，reserve 形同虚设（且 /status 的 Servable 口径会与实际选号裂缝）。

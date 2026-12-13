@@ -298,7 +298,7 @@ func (p *Pool) WindowProbeBlocked(uid, model string) string {
 		return "账号已停用"
 	case e.paused:
 		return "账号已暂停"
-	case p.reserveBlocked(e, p.modelFreeOf(e, model)):
+	case p.reserveBlocked(e, p.modelFreeOf(e, model), false):
 		return "余额触及保留积分"
 	case p.floorBlockedForRealmModel(e, model, e.a.Realm(), time.Now()):
 		return "余额低于积分保底且模型收费"
