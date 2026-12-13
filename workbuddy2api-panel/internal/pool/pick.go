@@ -110,6 +110,9 @@ func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string, reserve
 		if p.reserveBlocked(e, p.modelFreeOf(e, reqModel), false) {
 			continue // 保留积分：余额已知且 <= 阈值 → 停单（免费模型豁免）
 		}
+		if p.dailyCapped(e, now) {
+			continue // 当日积分预算用完：次日 0 点恢复，交给别的号
+		}
 		if p.inFlightFull(e) {
 			continue // 在途占满：跳过（max=0 不限时不触发）
 		}
@@ -689,6 +692,11 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 			// cands 为空会走到这里，兜底若不看 reserve 就会把刚停牌的号捞回来继续接付费
 			// 模型，reserve 形同虚设（且 /status 的 Servable 口径会与实际选号裂缝）。
 			// 免费档豁免复用 modelFreeOf（与正常路径同一查表）。
+			continue
+		}
+		if p.dailyCapped(e, now) {
+			// 当日预算用完：兜底是最后一道选号路径，同 reserve/floor 口径不能把它捞回来
+			// （满额要等到次日 0 点，捞回来只会继续烧穿上游额度）。
 			continue
 		}
 		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {

@@ -212,6 +212,7 @@ func main() {
 	p.SetAccountRouting(cfg.Pool.AccountPriority, cfg.Pool.AccountShare)
 	p.SetStrategy(cfg.Pool.SelectionStrategy) // 选号策略（weighted/round_robin/sequential）
 	p.SetBalanceWindow(balanceWindowOf(cfg))  // 窗口用量调度（默认 1h，"0" 关停）
+	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit) // 每账号每日积分预算（0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
 
@@ -1129,6 +1130,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetAccountRouting(newCfg.Pool.AccountPriority, newCfg.Pool.AccountShare)
 	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效
 	p.SetBalanceWindow(balanceWindowOf(newCfg))  // 窗口用量调度热生效
+	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit) // 每日预算热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)

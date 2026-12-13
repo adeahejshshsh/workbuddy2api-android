@@ -3,14 +3,15 @@
 package pool
 
 import (
-	"github.com/linguo2625469/workbuddy2api-panel/internal/cst"
 	"log"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/cst"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 )
 
@@ -79,12 +80,16 @@ func accessExpiry(e *entry) time.Time {
 // 只做标记，不改选号/罚号口径：这种号 chat 仍 200，禁用它等于自己先断服（issue #83）；
 // 但面板必须能把它和「冷却/限流」分开——前者等一等会自己好，后者等不到，只能在那天
 // 之前重新登录（issue #296）。清零点与 sessionDeadFails 相同：refresh 成功或人工复活。
-func (p *Pool) MarkRenewDead(uid string) {
+func (p *Pool) MarkRenewDead(uid, kind string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+	if e, ok := p.byUID[uid]; ok {
 		e.renewDead = true
-		p.dirty.Store(true) // 落盘：重启后仍要知道这个号已不可续期，否则面板又显示「能自动续」
+		e.renewDeadKind = kind
+		// 注：renewDead / renewDeadKind 都**不进** state 快照（persist.go 只落
+		// sessionDeadFails），置脏只是把同一轮里的其它运行态一起写下。重启后下一轮
+		// 余额刷新会重新置位 —— 这条标记本来就是「本轮观测到的死法」。
+		p.dirty.Store(true)
 	}
 }
 
@@ -104,6 +109,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 		// 走到这里说明 refresh 刚刚成功 ⇒ 续期链路又通了，「不可续期」标记必须撤掉。
 		if e.renewDead {
 			e.renewDead = false
+			e.renewDeadKind = ""
 			p.dirty.Store(true)
 		}
 	}
@@ -341,7 +347,7 @@ func (p *Pool) NoteSuccess(uid string) {
 // 而非「余额差」，所以单次误差被限制在一次请求的消费额内，且下一次签到/余额刷新
 // 会把它拉回权威值。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" {
+	if uid == "" || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
 		return
 	}
 	if tokens < 0 {
@@ -361,6 +367,9 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if !ok {
 		return
 	}
+	// 每日预算先记：实扣一律计入（跨模型求和），与能否折算单价无关——3D 按次计费
+	// 没有 token 观测（tokens=0），也必须算进当日已用，否则满额判定漏掉整条计费线。
+	p.noteDailySpendLocked(e, credit)
 	if credit > 0 {
 		// 余数累加（bug B6）：上游单次扣费常是 0.02~0.34 分，直接 int64(credit+0.5)
 		// 会全部抹零 —— credits/creditsExpiring/最早批次都不动，面板余额几乎只增不减，
@@ -559,6 +568,9 @@ func (p *Pool) AvailableUIDs() []string {
 		if p.reserveBlocked(e, p.modelFreeOf(e, ""), false) {
 			continue
 		}
+		if p.dailyCapped(e, now) {
+			continue
+		}
 		if p.inFlightFull(e) {
 			continue
 		}
@@ -589,6 +601,9 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
+		if p.dailyCapped(e, now) {
+			continue
+		}
 		if p.inFlightFull(e) {
 			continue
 		}
@@ -612,7 +627,7 @@ func (p *Pool) CapacityForModel(model, realm string) (modelAvailable, poolAvaila
 			poolAvailable++
 		}
 		if (realm == "" || e.a.Realm() == realm) && e.healthyForModel(now, model) &&
-			!p.floorBlockedForRealmModel(e, model, realm, now) {
+			!p.floorBlockedForRealmModel(e, model, realm, now) && !p.dailyCapped(e, now) {
 			modelAvailable++
 		}
 	}
@@ -647,6 +662,12 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	}
 	// 保留积分（粘性路径，硬线）：软线是「不接新会话」的线，粘性命中正是在续老会话，
 	// 所以这里按 continuation=true 走硬线——烧到硬线才解绑换号（上游 #102）。
+	if p.dailyCapped(e, now) {
+		// 当日预算满：粘性命中也必须让路（次日 0 点恢复），否则预算只拦得住新会话。
+		log.Printf("WARN: [pool] daily credit capped: sticky acct=%s model=%s spent=%.2f >= limit=%.2f, unbind",
+			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.dailySpentOn(cst.Day(now)), p.dailyCreditLimit)
+		return nil
+	}
 	if p.reserveBlocked(e, p.modelFreeOf(e, model), true) {
 		log.Printf("WARN: [pool] reserve: sticky acct=%s model=%s credits=%d <= reserve=%d, unbind",
 			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.reserveThreshold(e.a.Realm()))
@@ -698,6 +719,10 @@ func (p *Pool) PickByUID(uid string) *auth.Auth {
 	// 唯一的区别是 continuation=true —— 粘性命中按硬线判。
 	// 但粘性命中走 continuation=true：这个号正在服务本会话，只按硬线判（软线只拦新会话）。
 	if p.reserveBlocked(e, p.modelFreeOf(e, ""), true) {
+		p.mu.RUnlock()
+		return nil
+	}
+	if p.dailyCapped(e, now) {
 		p.mu.RUnlock()
 		return nil
 	}
@@ -808,6 +833,9 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		if p.inFlightFull(e) {
 			continue
 		}
+		if p.dailyCapped(e, now) {
+			continue // 当日满额：到明天 0 点才会恢复，不算可服务
+		}
 		// 存在性语义：只看账号级 healthy（bug P1-5）。
 		// 原先这里还有 `|| e.modelExempt()`，但它恒等于 healthy：
 		// modelExempt 要求 until/breakerUntil/degradeUntil 三个截止**都是零**，
@@ -819,6 +847,54 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		}
 	}
 	return false
+}
+
+// SetDailyCreditLimit 注入每账号每日积分预算（0 = 关闭）。热生效：改配置下一次 pick
+// 即生效。不落 state.json——config 是事实源，重启由 main 重新注入（同 SetAccountPriority）。
+func (p *Pool) SetDailyCreditLimit(v float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		v = 0
+	}
+	p.dailyCreditLimit = v
+}
+
+// noteDailySpendLocked 把一笔实扣计入账号当日累计（跨模型求和）。调用方持 p.mu。
+//
+// 预算关闭（dailyCreditLimit<=0）也记：面板要展示「今日已用」，且运维中途打开预算时
+// 当天立即有效，不必等到明天 0 点。长尾成本只是一次 float 加法，没有分配。
+func (p *Pool) noteDailySpendLocked(e *entry, credit float64) {
+	if credit <= 0 {
+		return
+	}
+	today := cst.Day(time.Now())
+	if e.dailyDay != today {
+		e.dailyDay = today
+		e.dailySpent = 0
+	}
+	e.dailySpent += credit
+	p.dirty.Store(true)
+}
+
+// dailySpentOn 返回 day == e.dailyDay 时的当日累计；跨天（或从未记账）视为 0。
+//
+// 读侧不写状态：statusOf 走 RLock，只有 NoteModelCost 能真正清零，否则读路径改 entry
+// 就是数据竞争。跨天不清内存，下次记账时顺手翻篇。
+func (e *entry) dailySpentOn(day string) float64 {
+	if e.dailyDay != day {
+		return 0
+	}
+	return e.dailySpent
+}
+
+// dailyCapped 报告该账号是否已用完当日预算（limit<=0 = 未启用，恒 false）。
+// 判据与上游一致：spent >= limit（等于上限也算满）。
+func (p *Pool) dailyCapped(e *entry, now time.Time) bool {
+	if p.dailyCreditLimit <= 0 {
+		return false
+	}
+	return e.dailySpentOn(cst.Day(now)) >= p.dailyCreditLimit
 }
 
 // List 返回所有账号状态（按 UID 排序，稳定输出）。
@@ -878,6 +954,10 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 12153/网关 401 的连击进度：0 时省略（omitempty），非 0 就是「离禁用还差几次」。
 		SessionDeadFails: e.sessionDeadFails,
 		RenewDead:        e.renewDead,
+		RenewDeadKind:        e.renewDeadKind,
+		DailyCreditSpent:     e.dailySpentOn(cst.Day(now)),
+		DailyCreditLimit:     p.dailyCreditLimit,
+		DailyCreditCapped:    p.dailyCapped(e, now),
 		AccessExpires:    accessExpiry(e),
 		NeedAuth:         e.needAuth,
 		APIKey:           e.a != nil && e.a.IsAPIKey(),
@@ -1321,6 +1401,9 @@ func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 		// paused/disabled 号不单独区分：它们已被 healthyForModel 判假挡在上面，
 		// 语义是「等一个会放出来的名额」，把暂停号算进来会让调用方无限等。
 		// 改 healthyForModel 的口径时，这条叠加必须同步复核。
+		if p.dailyCapped(e, now) {
+			continue // 满额要等到次日 0 点，等名额不会变好
+		}
 		if p.inFlightFull(e) && !p.floorBlockedForRealmModel(e, model, realm, now) {
 			return true
 		}

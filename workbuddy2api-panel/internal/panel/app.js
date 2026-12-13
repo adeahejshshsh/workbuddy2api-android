@@ -1063,6 +1063,14 @@ function renderAccounts(list) {
         || (bl > 0 ? '熔断' : (dg > 0 ? '连败降权' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
     } else tag = '<span class="tag ok">可用</span>'; // 两个分支都返回空串的三元已删（bug-14）
+    // 每日预算（pool.daily_credit_limit）：满额号加上警示徽标——网关已经不给它派单了，
+    // 状态列还写「可用」会让人以为池子没毛病。
+    const dayLimit = Number(s.daily_credit_limit) || 0;
+    const daySpent = Number(s.daily_credit_spent) || 0;
+    const dayCapped = s.daily_credit_capped === true;
+    if (dayCapped) {
+      tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+    }
     // 禁用行：先给「该怎么办」，原始 reason 作为细节跟在后面（运维排障时才需要它）。
     const note = s.disabled
       ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' +
@@ -1075,7 +1083,8 @@ function renderAccounts(list) {
     // 到期倒计时直接写在行里，而不是让人自己去翻 auths 里的 JWT。
     const renewNote = s.renew_dead
       ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' +
-        '<span class="tag bad" style="margin-right:6px">不可续期</span>' +
+        '<span class="tag bad" style="margin-right:6px">不可续期' +
+        (s.renew_dead_kind ? ' · ' + esc(s.renew_dead_kind) : '') + '</span>' +
         (s.access_expires
           ? esc(pkExpiryText(new Date(s.access_expires).getTime())) + '后断服务，需重新登录'
           : 'access token 到期即断服务，需重新登录') +
@@ -1112,6 +1121,10 @@ function renderAccounts(list) {
     // credits_raw。行内仍显示 0（可用），但把快照放进 tooltip：否则运维看不到死号里
     // 还压着多少积分，误以为余额被清空了（移植上游 f5d08c0，不改口径）。
     if (s.disabled && s.credits_raw > 0) credTip += '\n已禁用：可用 0，冻结快照 ' + s.credits_raw;
+    if (dayLimit > 0) {
+      credTip += '\n今日已用 ' + daySpent + ' / ' + dayLimit +
+        (dayCapped ? '（已满额，次日 0 点恢复）' : '');
+    }
     const costs = (s.model_costs || []).filter(c => c.model);
     if (costs.length) {
       credTip += '\n实测单价（credits/1K）：\n' + costs.map(c =>

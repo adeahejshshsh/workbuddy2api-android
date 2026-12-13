@@ -2,6 +2,54 @@
 
 ## 未发布
 
+### 同步上游：重登/热重载换上新凭证就撤掉「不可续期」（`eab03247`）
+
+`renewDead` 此前**只在 refresh 成功时清**，而重登走的是另外两条路：
+
+| 路径 | 为什么没清 |
+|---|---|
+| 面板 OAuth 重登 → `saveLoginAuth` → `Pool.Add` | `Add` 对已在池的号只换 `e.a`，条目上的 `renewDead` / `sessionDeadFails` 原样留着 |
+| 往 `auths/*.json` 放新文件 → `Reconcile` → `AdoptNewer` | 搬令牌但不碰标记 |
+
+后果不只是显示错：这种号可能被保活排除，**永远等不到那次能清它的 refresh**。
+
+两处都补上 `ClearSessionDead`（语义：换上新凭证 == refresh 成功 == RT 链路复活）。
+顺带把判死种类透出成 `renew_dead_kind`（`revoked` / `expired` / `invalid_grant` /
+`12153` / `gateway401` / `unknown`），面板标签显示「不可续期 · revoked」——运维据此
+区分「等窗口过了重登就行」与「这个号彻底废了」。与 `renewDead` 同生命周期。
+
+**顺手修一处注释撒谎**：`MarkRenewDead` 的注释写「落盘：重启后仍要知道」，而
+`persist.go` 的 `stateAccount` 从来只落 `sessionDeadFails`，`renewDead` 根本不在快照里。
+注释按事实改写（运行态，重启后下一轮余额刷新重新置位）。
+
+测试：`TestReconcileNewTokenClearsRenewDead`（含「没换凭证不许清」的反向断言）、
+`TestSaveLoginAuthClearsRenewDead`。
+
+### 同步上游：每账号每日积分预算 `pool.daily_credit_limit`（`8bcd43c5`）
+
+整池闸拦不住「一个号被烧穿、其他号还闲着」——上游额度是按账号算的。新增单账号闸：
+当日累计实扣 `usage.credit`（跨模型求和，CST 自然日切日）达到 `pool.daily_credit_limit`
+即退出选号，**次日 0 点自动恢复**。默认 **0 = 关闭**（钱相关开关，升级不该静默开始拒流）。
+
+判据落点：
+
+| 位置 | 行为 |
+|---|---|
+| `pickLocked` / 最早到期兜底 | 满额 continue（兜底是最后一道选号路径，不能把满额号捞回来） |
+| 粘性 `PickByUID` / `PickByUIDForModel` | 满额返回 nil → 解绑换号（只拦新会话等于没拦） |
+| `AvailableUIDs*` / `AvailableUIDsForRealm*` | 不出现在可用集合（否则面板报可用、请求报 no_healthy） |
+| `ServableNow` / `ServableForRealm` / `SlotWaitForRealm` | 满额不算可服务、不报「等名额」（等不来） |
+| `NoPick` | 新增 `daily_capped` 计数（不混进 cooling，处置不同：等次日而不是等解封） |
+| `/status` | 透出 `daily_credit_spent` / `daily_credit_limit` / `daily_credit_capped` |
+
+**`tokens<=0`（3D 按次计费）也计入日预算**：没有 token 观测只是算不出单价，实扣是真的，
+漏掉就等于满额判定对整条计费线失明。
+
+落盘：`stateAccount.daily_credit_spent` / `daily_credit_day` 只落**当天**的数，跨天不写不恢复
+—— 重启不该把昨天的用量带进今天，也不该重启就绕过预算。
+
+测试 5 条（默认关、到线让位、tokens=0 计入、三个状态字段、当日跨重启恢复 + 跨天丢弃）。
+
 ### 同步上游：保留积分软线 `reserve_credits_soft`——只停新会话（`442d1901`）
 
 保留积分本来只有一条线：余额 <= 阈值就整个号停单。问题是上游的**前缀缓存按账号算** ——

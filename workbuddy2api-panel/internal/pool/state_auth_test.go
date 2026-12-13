@@ -59,12 +59,12 @@ func TestAuthSummaryCounts(t *testing.T) {
 
 	// 1 个 RT 已死、AT 还剩 5 天 → 进 7d，不进 3d
 	p.Add(&auth.Auth{UID: "renewdead", ExpiresAt: now.Add(5 * 24 * time.Hour).Unix()})
-	p.MarkRenewDead("renewdead")
+	p.MarkRenewDead("renewdead", "revoked")
 	p.SetCredits("renewdead", 1000, 0) // 排除额度分层干扰
 
 	// 1 个 RT 已死、AT 还剩 2 天 → 7d 和 3d 都进
 	p.Add(&auth.Auth{UID: "renewdead3d", ExpiresAt: now.Add(2 * 24 * time.Hour).Unix()})
-	p.MarkRenewDead("renewdead3d")
+	p.MarkRenewDead("renewdead3d", "revoked")
 	p.SetCredits("renewdead3d", 1000, 0)
 
 	// 1 个未禁用但累计了 401
