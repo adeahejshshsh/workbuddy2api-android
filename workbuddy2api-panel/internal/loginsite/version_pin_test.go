@@ -6,20 +6,22 @@ import "testing"
 // 不引用常量自身（TestEndpointHeaders 的 wantUA 是从常量拼的，常量写错它也跟着错，
 // 抓不出漂移）。
 //
-// 依据 2026-12-02 本机国际版 5.11.7 分发包与真机抓包：
-//   - resources/install-manifest.json  appVersion = 5.11.7
-//   - resources/app.asar.unpacked/cli/product.json genieVersion = 5.11.7
-//   - 真机 /v2/plugin/auth/token/refresh RPC UA =
-//     `workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`
-//   - 真机 /v2/report / JSON 里 ideVersion=5.11.7、extVersion=5.11.7
+// 国际侧 2026-12-12 按本机 5.12.4 分发包重采（D:/software/WorkBuddyAI）：
+//   - resources/install-manifest.json  appVersion = 5.12.4
+//   - resources/app.asar.unpacked/cli/product.json genieVersion = 5.12.4
+//     （commit 59e2205b…、date 2026-12-08T10:48:00.106Z）
+//   - resources/app.asar.unpacked/cli/package.json @genie/agent-cli = 2.181.0
+//   - WorkBuddyAI-app.exe 的 FileVersion/ProductVersion 同为 5.12.4
+// 2026-12-02 那次 5.11.7 真机抓包只用来定 UA 形态
+// （`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
 //
 // 国内侧 2026-12-12 按 5.12.3 分发包重采：5.12.3 / CLI 2.181.0。
 func TestVersionConstantsPinShippedDistro(t *testing.T) {
 	cases := []struct{ name, got, want string }{
 		{"ClientVersionWorkBuddyCN", ClientVersionWorkBuddyCN, "5.12.3"},
-		{"ClientVersionWorkBuddyGL", ClientVersionWorkBuddyGL, "5.11.7"},
+		{"ClientVersionWorkBuddyGL", ClientVersionWorkBuddyGL, "5.12.4"},
 		{"ClientVersionBuiltinCLICN", ClientVersionBuiltinCLICN, "2.181.0"},
-		{"ClientVersionBuiltinCLIGL", ClientVersionBuiltinCLIGL, "2.176.0"},
+		{"ClientVersionBuiltinCLIGL", ClientVersionBuiltinCLIGL, "2.181.0"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -32,7 +34,7 @@ func TestVersionConstantsPinShippedDistro(t *testing.T) {
 func TestSiteUserAgentLiteral(t *testing.T) {
 	const (
 		cnUA = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
-		glUA = "workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"
+		glUA = "workbuddy-ai/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0"
 	)
 	for _, c := range []struct {
 		site Site
@@ -56,8 +58,8 @@ func TestAuthURLVersionLiteral(t *testing.T) {
 		want string
 	}{
 		{For(SiteCN), "5.12.3"},
-		{For(SiteIntl), "5.11.7"},
-		{For(SiteWorkBuddy), "5.11.7"},
+		{For(SiteIntl), "5.12.4"},
+		{For(SiteWorkBuddy), "5.12.4"},
 	} {
 		got := DecorateAuthURL(base, c.site, "", "")
 		if !containsParam(t, got, "version", c.want) {

@@ -27,7 +27,7 @@ const ClientVersion = "2.176.0"
 
 // ClientUA 设备授权链路的 User-Agent（CodeBuddy CLI 家族形态）。
 //
-// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.11.3 国内 / 5.11.7 国际）的设备码
+// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.12.3 国内 / 5.12.4 国际）的设备码
 // 三端点实测发的是桌面端 RPC 族 UA，见 Site.UserAgent。
 const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 
@@ -37,16 +37,17 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // + resources/install-manifest.json appVersion 三处一致。
 // CLI 段 = 该包 cli/package.json 的 @genie/agent-cli，**随包走**。
 //
-// 国际侧 2026-12-02 按本机 5.11.7 分发包重采：install-manifest appVersion
-// = 5.11.7，cli/product.json genieVersion = 5.11.7，内置 CLI 与国内同为
-// 2.176.0（真机 /v2/plugin/auth/token/refresh 的 RPC UA 段
-// `workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0` 实测一致）。
+// 国际侧 2026-12-12 按本机 5.12.4 分发包重采：install-manifest appVersion
+// = 5.12.4，cli/product.json genieVersion = 5.12.4，内置 CLI 2.181.0
+//（cli/package.json @genie/agent-cli，与 CN 5.12.3 同号）。2026-12-02 那次
+// 5.11.7 真机 /v2/plugin/auth/token/refresh 抓包只用来定 UA 形态
+//（`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
 // 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
 const (
 	ClientVersionWorkBuddyCN  = "5.12.3"
-	ClientVersionWorkBuddyGL  = "5.11.7"
+	ClientVersionWorkBuddyGL  = "5.12.4"
 	ClientVersionBuiltinCLICN = "2.181.0"
-	ClientVersionBuiltinCLIGL = "2.176.0"
+	ClientVersionBuiltinCLIGL = "2.181.0"
 )
 
 // 站点标识（对外 API 取值）。
@@ -77,11 +78,11 @@ type Site struct {
 	// 不是 `CLI/<ver> CodeBuddy/<ver>`：
 	//
 	//	CN 5.11.3  WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0
-	//	GL 5.11.7  workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0
+	//	GL 5.12.4  workbuddy-ai/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0
 	//
 	// 形态结论来自 10-30 那轮（当时代码装的是 GL 5.9.4），版本段按当前分发包走：
-	// 2026-12-02 本机 5.11.7 抓包的 /v2/plugin/auth/token/refresh 实测同样是
-	// RPC 族形态、版本段 5.11.7 / CLI 2.176.0。
+	// 2026-12-02 本机 5.11.7 抓包的 /v2/plugin/auth/token/refresh 实测同样是 RPC 族形态；
+	// 版本段 5.12.4 / CLI 2.181.0 取自当前 5.12.4 分发包（静态，未重抓）。
 	//
 	// 空 = 保留 ClientUA（CodeBuddy CLI 家族），仅供未复核的站点兜底。
 	UserAgent string
@@ -98,9 +99,9 @@ type Site struct {
 	// 并编进回调地址——它确实被读取，不是装饰。空 = 不加（未复核站点）。
 	//
 	// 国际版取同一个包版本：2026-11-14 那轮 GL 原文是 `version=5.9.4`，与当时装的
-	// 分发包一致。当前分发包 5.11.7，本仓没有 5.11.7 的授权链接抓包（已登录，无法
+	// 分发包一致。当前分发包 5.12.4，本仓没有 5.12.4 的授权链接抓包（已登录，无法
 	// 复现登录流程），但「写自己的包版本」这条规则在 CN 侧已被风险上下文读取验证，
-	// 故按包版本跟到 5.11.7，而不是停在旧包号。
+	// 故按包版本跟到 5.12.4，而不是停在旧包号。
 	Version string
 }
 
@@ -113,7 +114,7 @@ type Site struct {
 // 2026-10-30 真机实测：
 //
 //	CN 5.11.3  POST /v2/plugin/auth/state?platform=workbuddy
-//	GL 5.11.7  POST /v2/plugin/auth/state?platform=workbuddy-ai
+//	GL 5.12.4  POST /v2/plugin/auth/state?platform=workbuddy-ai
 //
 // 旧实现一律发 platform=CLI —— 取了顶层字段，两个真机形态都不符。
 var (
@@ -380,7 +381,7 @@ func CodeFatal(code int) bool {
 // DecorateAuthURL 按真机实测补齐授权链接参数（对应官方的 appendHostLoginJourneyParams /
 // appendAuthUrlParams / appendLoginPageHintParams）：
 //
-//	version=<site.Version>      官方写自己的包版本（CN 5.11.3 / GL 5.11.7，与 UA 同源）；
+//	version=<site.Version>      官方写自己的包版本（CN 5.12.3 / GL 5.12.4，与 UA 同源）；
 //	                            CN 授权页会把它转给 console/auth/risk-context 并编进回调
 //	loginSessionId=<id>         官方客户端本地生成的登录会话标识；只对 platform=workbuddy
 //	                            （CN）追加，授权页读它并原样带进 signin-callback
