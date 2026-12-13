@@ -207,6 +207,7 @@ func main() {
 	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底放行倍率上限（0 = 严格）
 	// 保留积分（缺省 10，显式 0 = 关闭）+ 账号级路由偏好（issue #62）。
 	p.SetReserveCredits(reserveCreditsOf(cfg))
+	p.SetReserveCreditsSoft(cfg.Pool.ReserveCreditsSoft) // 保留积分软线：只停新会话（0 = 关闭）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
 	p.SetAccountRouting(cfg.Pool.AccountPriority, cfg.Pool.AccountShare)
 	p.SetStrategy(cfg.Pool.SelectionStrategy) // 选号策略（weighted/round_robin/sequential）
@@ -1123,6 +1124,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetCreditFloorByRealm(newCfg.Pool.CreditFloorByRealm) // 按域覆盖热生效（issue #147）
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底放行倍率上限热生效
 	p.SetReserveCredits(reserveCreditsOf(newCfg))           // 保留积分热生效
+	p.SetReserveCreditsSoft(newCfg.Pool.ReserveCreditsSoft) // 软线热生效（0 = 关闭）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm)
 	p.SetAccountRouting(newCfg.Pool.AccountPriority, newCfg.Pool.AccountShare)
 	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效

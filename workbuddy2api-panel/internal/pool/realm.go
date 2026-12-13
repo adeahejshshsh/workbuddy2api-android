@@ -69,7 +69,7 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 		if p.floorBlockedNoModelLocked(e, e.a.Realm(), now) {
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, "")) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, ""), false) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -107,7 +107,7 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -155,7 +155,7 @@ func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
 		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
 		if p.inFlightFull(e) {

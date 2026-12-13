@@ -1,5 +1,34 @@
 # 变更记录
 
+## 未发布
+
+### 同步上游：保留积分软线 `reserve_credits_soft`——只停新会话（`442d1901`）
+
+保留积分本来只有一条线：余额 <= 阈值就整个号停单。问题是上游的**前缀缓存按账号算** ——
+一个几十万 token 的会话在临界点被换号，下一个号要把整段前缀重算一遍，代价远高于让这个
+号把余额烧到硬线（上游 workbuddy2api-hub#102）。
+
+新增软线：`pool.reserve_credits_soft`（默认 **0 = 关闭**，行为与旧版逐字节一致）。
+配了且高于硬线时：
+
+| 场景 | 判据 |
+|---|---|
+| 新会话选号（轮换 / 兜底 / 可用集合 / healthz / 状态口径） | 软线：余额 <= 软线即停 |
+| 粘性命中（`PickByUID` / `PickByUIDForModel`） | 硬线：烧到 `reserve_credits` 才解绑换号 |
+
+- `reserveBlocked(e, modelFree, continuation)` 新增 `continuation` 参数，判据收敛在
+  `reserveSoftThresholdFor`：软线**配得比硬线低**时不放宽，仍按硬线（软线是「提前停」的
+  线，不是「允许烧更深」的线）。
+- `PickByUIDForModel` 此前**没有**任何保留积分判定（只有积分保底 + 在途），这次一并补上
+  硬线判定：粘性路径不该是绕过保号的缺口。
+- 配置面板加「保留积分软线」输入，热生效（`saveConfig` 与启动两处都接线）。
+- 本仓没有上游 #68 的 `reserve_credits_by_uid` 账号级覆盖，所以「清仓号压过软线」那条
+  优先级规则没有对应语义 —— 行为边界改由 `TestReserveSoftBelowHardLineStillUsesHard` 钉住。
+
+测试：`internal/pool/reserve_soft_test.go`（4 条：只停新会话 / 老会话仍守硬线 / 关闭即旧
+行为 / 软线低于硬线不放宽）、`cmd/server/reserve_soft_config_test.go`（默认 0、文件覆盖、
+负值钳 0）。全量 `tests/run.sh all` 29/29、`check_*.py` 14/14。
+
 ## v1.35.28（2026-12-10）
 
 > 继续同步上游（第 14 → 25 轮，25 批）：会话粘性改 MRU 候选、额度扫描与真实限流账本、

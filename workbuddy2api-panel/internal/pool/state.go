@@ -243,11 +243,17 @@ func (p *Pool) NoteError(uid string) {
 //   - 从未查到余额的账号不受影响 —— 否则新导入、还没刷过余额的号会被 0 值直接停掉；
 //   - 免费号（creditsTotal 恒 0）与「余额接口长期失败」的号不再被永久豁免保底：
 //     原先 total == 0 让整条规则短路，credits 已是 0 也照常接单，保留积分形同虚设。
-func (p *Pool) reserveBlocked(e *entry, modelFree bool) bool {
+// continuation=true（这个号已经在服务当前会话）时按**硬线**判，否则按软线
+// （见 reserveSoftThresholdFor）——软线只用来停新会话，避免在临界点把暖着缓存的老
+// 会话换走（上游 #102）。
+func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	if modelFree {
 		return false
 	}
 	t := p.reserveThreshold(e.a.Realm())
+	if !continuation {
+		t = p.reserveSoftThresholdFor(e)
+	}
 	return t > 0 && (e.creditsKnown || e.creditsTotal > 0) && e.credits <= t
 }
 
@@ -550,7 +556,7 @@ func (p *Pool) AvailableUIDs() []string {
 		if p.floorBlockedNoModelLocked(e, e.a.Realm(), now) {
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, "")) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, ""), false) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -580,7 +586,7 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
 			continue
 		}
-		if p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -639,6 +645,13 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.creditFloorFor(e.a.Realm()))
 		return nil
 	}
+	// 保留积分（粘性路径，硬线）：软线是「不接新会话」的线，粘性命中正是在续老会话，
+	// 所以这里按 continuation=true 走硬线——烧到硬线才解绑换号（上游 #102）。
+	if p.reserveBlocked(e, p.modelFreeOf(e, model), true) {
+		log.Printf("WARN: [pool] reserve: sticky acct=%s model=%s credits=%d <= reserve=%d, unbind",
+			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.reserveThreshold(e.a.Realm()))
+		return nil
+	}
 	if p.inFlightFull(e) {
 		return nil
 	}
@@ -681,8 +694,10 @@ func (p *Pool) PickByUID(uid string) *auth.Auth {
 		return nil
 	}
 	// 保留积分同判据：无模型上下文判不出「免费模型豁免」，按严格口径处理 ——
-	// 这正是 pick(reqModel=="") 的口径（p.reserveBlocked(e, p.modelFreeOf(e, ""))）。
-	if p.reserveBlocked(e, p.modelFreeOf(e, "")) {
+	// 这正是 pick(reqModel=="") 的口径（p.reserveBlocked(e, p.modelFreeOf(e, ""), false)），
+	// 唯一的区别是 continuation=true —— 粘性命中按硬线判。
+	// 但粘性命中走 continuation=true：这个号正在服务本会话，只按硬线判（软线只拦新会话）。
+	if p.reserveBlocked(e, p.modelFreeOf(e, ""), true) {
 		p.mu.RUnlock()
 		return nil
 	}
@@ -846,7 +861,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsTotal:             activeCredits(e.creditsTotal, e.disabled),
 		CreditsRaw:               e.credits,
 		LatencyEWMA:              latencySnapshot(e),
-		ReserveBlocked:           p.reserveBlocked(e, p.modelFreeOf(e, "")),
+		ReserveBlocked:           p.reserveBlocked(e, p.modelFreeOf(e, ""), false),
 		Priority:                 p.priorityOf(uid),
 		Share:                    p.shareOf(uid),
 		CreditsExpiring:          e.creditsExpiring,

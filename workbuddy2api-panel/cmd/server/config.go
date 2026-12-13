@@ -556,6 +556,11 @@ type Config struct {
 		// 未配置（键缺席）→ 默认 10；显式写 0 = 关闭；从未查到余额的账号不受影响。
 		// 指针类型用于区分「未配置」（nil → 默认 10）与「显式 0」（关闭）。
 		ReserveCredits *int64 `json:"reserve_credits"`
+		// ReserveCreditsSoft 保留积分**软线**：余额 <= 该值只停「新会话」，已绑定在这个号上
+		// 的会话继续烧到 reserve_credits（硬线）才换号。默认 0 = 关闭（行为与旧版一致）。
+		// 为什么要这条线：上游前缀缓存是按账号算的，一个几十万 token 的会话在临界点被
+		// 换号就要整段重算，代价远高于让它把余额烧到硬线（上游 #102）。
+		ReserveCreditsSoft int64 `json:"reserve_credits_soft"`
 		// ReserveCreditsByRealm 按域覆盖上面的阈值（键 "cn"/"global"，0 = 该域关闭）；
 		// 未写的域回落全局值。
 		ReserveCreditsByRealm map[string]int64 `json:"reserve_credits_by_realm"`
@@ -1486,6 +1491,10 @@ func (c *Config) normalize() error {
 		c.Pool.ReserveCredits = &v
 	case *c.Pool.ReserveCredits < 0:
 		*c.Pool.ReserveCredits = 0
+	}
+	// 软线负值归零：0 = 关闭 = 新老会话都按硬线判（旧行为）。
+	if c.Pool.ReserveCreditsSoft < 0 {
+		c.Pool.ReserveCreditsSoft = 0
 	}
 	for k, v := range c.Pool.ReserveCreditsByRealm {
 		if k != "cn" && k != "global" {
