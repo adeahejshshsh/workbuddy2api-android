@@ -4927,6 +4927,7 @@ function renderExpiry(d) {
     if (y.key === null) return -1;
     return x.key < y.key ? -1 : 1;
   });
+  let frozenCount = 0;
   const rows = keyed.map(({ a }) => {
     if (a.error) {
       return '<div class="exp-row"><span class="exp-dot" style="background:var(--ink-3)"></span>' +
@@ -4941,22 +4942,31 @@ function renderExpiry(d) {
     }
     const first = bs[0];
     const days = expDaysLeft(first.date, today);
+    // 禁用 / 暂停的号不参与选号，积分无法消耗（上游 8e2ff9d6）：日均需耗留 —，
+    // 颜色弱化，但保留日期与金额 —— 重新登录 / 解禁后积分仍在，到期前重登是行动信号。
+    const frozen = !!(a.disabled || a.paused);
     const daily = Math.ceil(first.remain / Math.max(1, days));
     const week = bs.filter(b => expDaysLeft(b.date, today) <= 7)
       .reduce((s, b) => s + b.remain, 0);
-    // 危险度：≤3 天红（不抓紧就真没了）、≤7 天琥珀、更远绿。
+    // 危险度：≤3 天红（不抓紧就真没了）、≤7 天琥珀、更远绿；冻结号一律弱化。
     // 上游扣包是 FEFO（按失效时刻升序，实测两号口径一致）：这些快过期批次正是
     // 被消耗得最快的，日均需耗给的是「哪怕单靠这个账号的自然流量也能对齐」的参照。
-    const cls = days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
+    const cls = frozen ? 'var(--ink-3)'
+      : days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
     const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
     const more = bs.length > 4 ? '　等 ' + bs.length + ' 批' : '';
     const rest = bs.slice(1, 4).map(b =>
       '随后 ' + esc(b.date.slice(5)) + ' · ' + fmtTok(b.remain)).join('　') + more;
+    const frozenBadge = frozen
+      ? '<span class="tag mute" style="margin-left:6px" title="不参与选号，积分无法消耗；重新登录 / 解禁后可在到期前使用">' +
+        (a.disabled ? '已禁用' : '已暂停') + '·不可消耗</span>'
+      : '';
+    if (frozen) frozenCount++;
     return '<div class="exp-row"><span class="exp-dot" style="background:' + cls + '"></span>' +
-      '<span class="exp-nm">' + esc(a.nickname || String(a.uid || '').slice(0, 8)) + '</span>' +
+      '<span class="exp-nm">' + esc(a.nickname || String(a.uid || '').slice(0, 8)) + frozenBadge + '</span>' +
       '<span class="exp-main">最近到期 <b>' + esc(first.date) + '</b>（' + dayWord +
-      '）· 该批 <b>' + fmtTok(first.remain) + '</b> 积分 · 到期前日均需耗 ≥<b>' +
-      fmtTok(daily) + '</b>' +
+      '）· 该批 <b>' + fmtTok(first.remain) + '</b> 积分 · ' +
+      (frozen ? '到期前日均需耗 <b>—</b>（不可消耗）' : '到期前日均需耗 ≥<b>' + fmtTok(daily) + '</b>') +
       (week > first.remain ? ' · 7 天内合计 ' + fmtTok(week) : '') +
       (rest ? '<div class="note">' + rest + '</div>' : '') +
       '</span></div>';
@@ -4964,9 +4974,10 @@ function renderExpiry(d) {
   $('expList').innerHTML = rows || '<div class="empty">没有账号</div>';
   // 数据新鲜度透明化：走缓存时标注年龄，免得把旧数据误当实时。
   const ageMin = lastPackages ? Math.floor((Date.now() - lastPackagesAt) / 60000) : 0;
+  const frozenSuffix = frozenCount ? '（其中 ' + frozenCount + ' 个不可消耗）' : '';
   $('expNote').textContent = (lastPackagesAt && ageMin > 0)
-    ? list.length + ' 个账号 · ' + ageMin + ' 分钟前的数据，可点「检查」刷新'
-    : list.length + ' 个账号 · 实时查询上游';
+    ? list.length + ' 个账号' + frozenSuffix + ' · ' + ageMin + ' 分钟前的数据，可点「检查」刷新'
+    : list.length + ' 个账号' + frozenSuffix + ' · 实时查询上游';
   $('expBox').hidden = false;
 }
 
@@ -4995,8 +5006,14 @@ function renderExpirySnapshot(d) {
     if (y.key === null) return -1;
     return x.key - y.key;
   });
+  let frozenCount = 0;
   const rows = keyed.map(({ a, ms }) => {
     const nm = esc(a.nickname || String(a.uid || '').slice(0, 8));
+    const frozen = !!(a.disabled || a.paused);
+    const frozenBadge = frozen
+      ? '<span class="tag mute" style="margin-left:6px" title="不参与选号，积分无法消耗；重新登录 / 解禁后可在到期前使用">' +
+        (a.disabled ? '已禁用' : '已暂停') + '·不可消耗</span>'
+      : '';
     if (!ms || !a.credits_earliest_remaining) {
       return '<div class="exp-row"><span class="exp-dot" style="background:var(--ok)"></span>' +
         '<span class="exp-nm">' + nm + '</span>' +
@@ -5010,7 +5027,8 @@ function renderExpirySnapshot(d) {
     const days = Math.max(0, Math.round((d1 - d0) / 86400000));
     const remain = Number(a.credits_earliest_remaining || 0);
     const daily = Math.ceil(remain / Math.max(1, days));
-    const cls = days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
+    const cls = frozen ? 'var(--ink-3)'
+      : days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
     const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
     // 本地格式化（bug #7）：toISOString() 输出 UTC 日期，西半球时区会比实际早一天。
     const when = (() => {
@@ -5018,16 +5036,19 @@ function renderExpirySnapshot(d) {
       const p2 = n => String(n).padStart(2, '0');
       return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
     })();
+    if (frozen) frozenCount++;
     return '<div class="exp-row"><span class="exp-dot" style="background:' + cls + '"></span>' +
-      '<span class="exp-nm">' + nm + '</span>' +
+      '<span class="exp-nm">' + nm + frozenBadge + '</span>' +
       '<span class="exp-main">最近到期 <b>' + esc(when) + '</b>（' + dayWord +
-      '）· 该批 <b>' + fmtTok(remain) + '</b> 积分 · 到期前日均需耗 ≥<b>' +
-      fmtTok(daily) + '</b>' +
+      '）· 该批 <b>' + fmtTok(remain) + '</b> 积分 · ' +
+      (frozen ? '到期前日均需耗 <b>—</b>（不可消耗）' : '到期前日均需耗 ≥<b>' + fmtTok(daily) + '</b>') +
       '<div class="note">仅最早一批，点「检查」看全部到期批次</div>' +
       '</span></div>';
   }).join('');
   $('expList').innerHTML = rows || '<div class="empty">没有账号</div>';
-  $('expNote').textContent = list.length + ' 个账号 · 快照（来自本地状态，点「检查」拉实时明细）';
+  $('expNote').textContent = list.length + ' 个账号' +
+    (frozenCount ? '（其中 ' + frozenCount + ' 个不可消耗）' : '') +
+    ' · 快照（来自本地状态，点「检查」拉实时明细）';
   $('expBox').hidden = false;
 }
 
