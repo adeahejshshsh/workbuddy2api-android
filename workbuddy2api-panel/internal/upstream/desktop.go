@@ -89,26 +89,26 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"product":      "SaaS",
 		// 三元组是**打包期常量**（commit / releaseDate 无法从版本号推导），只能跟着
 		// 分发包重采。本仓这套指纹不分档（CN / GL 共用一份），取的是 CN 分发包的值：
-		// 2026-11-16 按 5.11.3.43806934 更新，来源同旧值口径 —— cli/product.json 的
-		// genieVersion / commit / date，并与安装包文件名里的短 hash `ecace0f7` 交叉一致：
+		// 2026-12-12 按 5.12.3 分发包重采，来源同旧值口径 —— cli/product.json 的
+		// genieVersion / commit / date：
 		//
-		//	genieVersion = 5.11.3
-		//	commit       = ecace0f7028166695994300182295329b8b95449
-		//	date         = 2026-11-12T16:49:29.764Z → 1794502169764
+		//	genieVersion = 5.12.3
+		//	commit       = ecf7b820832c1ea9d8139651012fe64f67514636
+		//	date         = 2026-12-02T17:49:27.233Z → 1796233767233
 		//
-		// 旧值（5.9.3：d4692421… / 1793093056315）来自真机 /v2/report 的 7 条事件，
-		// 与当时的 product.json 交叉一致；新值目前只有静态证据（没抓 5.11.3 真机的
-		// 上报事件），releaseDate 取的是 product.json 的 date 而不是报告事件值 ——
-		// 两者历史上相差约 5s。抓到新版真机事件后按实测覆盖。
-		"releaseDate": int64(1794502169764),
-		"commit":      "ecace0f7028166695994300182295329b8b95449",
+		// 旧值（5.11.3：ecace0f7… / 1794502169764）来自 5.11.3 分发包；再旧的 5.9.3
+		// 三元组来自真机 /v2/report 的 7 条事件。新值只有静态证据（没抓 5.12.3 真机的
+		// 上报事件），releaseDate 取 product.json 的 date 而非报告事件值 —— 两者历史上
+		// 相差约 5s。抓到新版真机事件后按实测覆盖。
+		"releaseDate": int64(1796233767233),
+		"commit":      "ecf7b820832c1ea9d8139651012fe64f67514636",
 		"ideName":     "WorkBuddy",
 		"ideType":     "WorkBuddy",
-		"ideVersion":  "5.11.3",
+		"ideVersion":  "5.12.3",
 		"machineId":   deriveID(a, "machine"),
 		"sessionId":   deriveID(a, "session"),
 		"extName":     "workbuddy-desktop",
-		"extVersion":  "5.11.3",
+		"extVersion":  "5.12.3",
 		"os":          "win32",
 		"arch":        "x64",
 		"osVersion":   "10.0.26220",

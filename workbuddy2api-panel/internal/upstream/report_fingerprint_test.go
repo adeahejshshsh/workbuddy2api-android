@@ -11,20 +11,20 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
-func TestDesktopFingerprint593(t *testing.T) {
+func TestDesktopFingerprint523(t *testing.T) {
 	fp := desktopFingerprint(&auth.Auth{UID: "u1"})
 	want := map[string]string{
-		"ideVersion": "5.11.3",
-		"extVersion": "5.11.3",
-		"commit":     "ecace0f7028166695994300182295329b8b95449",
+		"ideVersion": "5.12.3",
+		"extVersion": "5.12.3",
+		"commit":     "ecf7b820832c1ea9d8139651012fe64f67514636",
 	}
 	for k, v := range want {
 		if got, _ := fp[k].(string); got != v {
 			t.Errorf("%s=%q want %q", k, got, v)
 		}
 	}
-	if got, _ := fp["releaseDate"].(int64); got != 1794502169764 {
-		t.Errorf("releaseDate=%d want 1794502169764", got)
+	if got, _ := fp["releaseDate"].(int64); got != 1796233767233 {
+		t.Errorf("releaseDate=%d want 1796233767233", got)
 	}
 	// 机器/会话 id 仍按账号稳定派生（body 里本来就该有，与头不同）。
 	if fp["machineId"] == "" || fp["sessionId"] == "" {

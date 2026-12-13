@@ -2,6 +2,30 @@
 
 ## 未发布
 
+### 同步上游：国内版出站指纹跟到 5.12.3（`6986f7aa`）
+
+整机换到 WorkBuddy 5.12.3 之后，CN 版本段与内置 CLI 段都旧了：
+
+| 项 | 旧 | 新 | 证据 |
+|---|---|---|---|
+| `client_version`（CN） | 5.11.3 | **5.12.3** | `install-manifest.json` appVersion + `cli/product.json` genieVersion 三处一致 |
+| `cli_version`（CN） | 2.176.0 | **2.181.0** | `cli/package.json` 的 `@genie/agent-cli`，客户端 `resolveBundledCliUserAgent()` 原样拼成 `CLI/<ver>` |
+| `/v2/report` 三元组 | 5.11.3 / `ecace0f7…` / 1794502169764 | **5.12.3 / `ecf7b820…` / 1796233767233** | 同为 `cli/product.json` 的 genieVersion / commit / date |
+
+运行时旁证：客户端自带探针 `GET 127.0.0.1:18488/workbuddy/probe` 回
+`{"app":"workbuddy-desktop","version":"5.12.3","platform":"win32"}`。
+
+**国际版一律不动**（5.11.7 / CLI 2.176.0）：本机没有国际版 5.12.x 包，没有证据就不改。
+`version_pin_test` 里 global 侧的字面量明确不许跟着变。
+
+**没有跟进 `checkinUA`（5.12.0 起签到族单独换 UA）**：上游的 billing UA 默认是
+`axios/1.16.1`，所以那条改动是「给签到路径加一个 WorkBuddy 串」；而本仓
+`billingUA` 本来就把**所有** billing 路径发成 `WorkBuddy/<clientVersion>` ——
+签到族早已是 5.12 形态，再加一层等于同一串写两遍。这是有意的口径差异，不是漏做。
+
+测试：`version_pin` / `useragent` / `report_fingerprint`（三元组字面量）全部跟着改，
+`TestDesktopFingerprint593` → `TestDesktopFingerprint523`。
+
 ### 同步上游：重登/热重载换上新凭证就撤掉「不可续期」（`eab03247`）
 
 `renewDead` 此前**只在 refresh 成功时清**，而重登走的是另外两条路：
