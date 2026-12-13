@@ -3950,15 +3950,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if noPickFailed {
 		h.logNoSelectable(realm, curModel, status, code, noPick)
 	}
+	// 长时间额度窗口的结构化字段（对齐上游 unavailable_pool）：全池该模型被「用量配额」
+	// 挡住，且最早解封在 10 分钟以外。响应带 reset_at（Unix 秒），客户端（Hermes 等）
+	// 可立即展示真实重置时刻，而不是按默认退避空转。
+	//
+	// retryable:false 只给「我们自己按窗口百分比停的车」（上游 2fab825d）：那是这个模型的
+	// 额度真的到顶，等窗口过去才行；上游 6000/6004 是模型级限流，换模型就能继续跑，标成
+	// 不可重试会把客户端整轮打死 —— 它们只带 reset_at，重试语义交给 429 本身。
+	var quotaWindowFields map[string]any
+	if modelBlock.Blocked {
+		if modelBlockAllWindowQuota(modelBlock) {
+			quotaWindowFields = modelQuotaWindowFields(modelBlock.Until, true)
+		} else if modelBlockAllQuota(modelBlock) {
+			quotaWindowFields = modelQuotaWindowFields(modelBlock.Until, false)
+		}
+	}
 	if quotaCode != 0 {
-		writeModelQuotaError(w, quotaCode, msg, hint, upBrief)
+		writeModelQuotaError(w, quotaCode, msg, hint, upBrief, quotaWindowFields)
 	} else if code == "upstream_busy" {
 		// 排队错误：响应头已提交时写成客户端能识别的可重试形态，见 writeUpstreamBusyError。
 		secs, _ := strconv.Atoi(w.Header().Get("Retry-After"))
 		writeUpstreamBusyError(w, secs, msg, hint, upBrief)
 	} else if code == "insufficient_quota" && quotaCode == 0 {
 		// 我们自己的窗口百分比停车（#305）：走 insufficient_quota 语义，不冒充上游 6004。
-		writeOpenAIQuotaError(w, msg, hint, upBrief)
+		writeOpenAIQuotaError(w, msg, hint, upBrief, quotaWindowFields)
 	} else {
 		writeOpenAIErrorFull(w, status, code, msg, hint, upBrief)
 	}
@@ -4565,7 +4580,7 @@ func writeUpstreamBusyError(w http.ResponseWriter, retryAfterSec int, msg, hint 
 // **我们自己的**预防性停车 —— 上游根本没回过 6004，冒充它会让客户端按上游码判断
 // 「等到重置就好」，而真实原因是免费窗口快用完了。type/code 都给 insufficient_quota，
 // 客户端（OpenAI SDK 等）据此走额度分支而不是普通 api_error。
-func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string, br *upstream.ErrorBrief) {
+func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string, br *upstream.ErrorBrief, extra map[string]any) {
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
 		k.writeErrorFrame(http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota", msg, hint)
 		return
@@ -4577,6 +4592,9 @@ func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string, br *upstream
 	}
 	if hint != "" {
 		errObj["gateway_hint"] = hint
+	}
+	for k, v := range extra {
+		errObj[k] = v
 	}
 	if br != nil {
 		if br.Code != "" {
@@ -4834,12 +4852,32 @@ func modelQuotaCode(reason string) int {
 	return 6004
 }
 
+// quotaWindowNotRetryableAfter 窗口剩余超过该值才下发结构化字段：短窗口让客户端正常
+// 退避就行，标 retryable:false 反而会让它放弃本可恢复的重试。
+const quotaWindowNotRetryableAfter = 10 * time.Minute
+
+// modelQuotaWindowFields 组装「长时间额度窗口」的结构化字段：reset_at 是最早解封时刻
+// （Unix 秒，与上游 unavailable_pool 同口径）；notRetryable 时另带 retryable:false。
+//
+// Until 零值（上游没给重置时刻）或剩余不足 quotaWindowNotRetryableAfter 时返回 nil：
+// 宁可让客户端按普通可重试处理，也不谎报一个它其实等得到的窗口。
+func modelQuotaWindowFields(until time.Time, notRetryable bool) map[string]any {
+	if until.IsZero() || time.Until(until) <= quotaWindowNotRetryableAfter {
+		return nil
+	}
+	fields := map[string]any{"reset_at": until.Unix()}
+	if notRetryable {
+		fields["retryable"] = false
+	}
+	return fields
+}
+
 // writeModelQuotaError 全池该模型用量配额耗尽（6004/6000）专用响应：429 + 上游业务码。
 // code 用**数字**是刻意的：客户端是按数字业务码判「能不能重试」的（codebuddy CLI
 // 对 429 只重试 14003/6001/6002/6005/6006 这类瞬时速率码，6004 在黑名单外），
 // 写成 "insufficient_quota" 字符串会让它既认不出配额也认不出业务码。
 // type 仍标 insufficient_quota：OpenAI 口径里这就是「别重试，去等额度」。
-func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string, br *upstream.ErrorBrief) {
+func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string, br *upstream.ErrorBrief, extra map[string]any) {
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
 		k.writeErrorFrame(http.StatusTooManyRequests, "insufficient_quota", strconv.Itoa(code), msg, hint)
 		return
@@ -4851,6 +4889,9 @@ func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string, br 
 	}
 	if hint != "" {
 		e["gateway_hint"] = hint
+	}
+	for k, v := range extra {
+		e[k] = v
 	}
 	// 上游的结构化字段照带：客户端（和排障的人）要拿 request_id 找上游核对，
 	// 只把它塞在 message 文本里等于丢了一半（此前 503 路径是带这些键的，

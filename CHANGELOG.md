@@ -2,6 +2,27 @@
 
 ## 未发布
 
+### 同步上游：`retryable:false` 只给自家窗口停车（`2fab825d`）
+
+429 的额度窗口此前不分来源：上游 6004/6000（**模型级**限流，换个模型就能继续跑）也带
+`retryable:false`，客户端据此把整轮打死 —— 它本可以换个模型继续。
+
+现在分两档：
+
+| 来源 | 字段 |
+|---|---|
+| 上游 6004/6000 全池该模型配额耗尽 | `reset_at`（Unix 秒），**不带** `retryable` |
+| 我们自己按窗口百分比停的车（#305） | `reset_at` + `retryable:false` |
+
+窗口短于 **10 分钟**（或上游没给重置时刻）时两档都**不下发**结构化字段：让客户端按普通
+可重试退避就行，标 `retryable:false` 反而会让它放弃本可恢复的重试。
+
+字段挂在 429 的 `error` 对象上（`writeModelQuotaError` / `writeOpenAIQuotaError` 共用一个
+`extra` 映射），SSE 已提交时走 error 帧，与既有两条出口一致。
+
+测试 `TestModelQuotaWindowFields`：零值 → nil、5 分钟 → nil、30 分钟上游 → 只有 `reset_at`、
+30 分钟自家 → `reset_at` + `retryable:false`。
+
 ### 同步上游：导入接受单键静态 API Key、备注随备份走（`4ba936cb` 的前半）
 
 **单键静态 Key 能导入了**：BuddyRelay 一类导出把 `ck_`/`pt_` 开头的静态 Key 放在单独的
