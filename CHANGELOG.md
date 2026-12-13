@@ -2,6 +2,36 @@
 
 ## 未发布
 
+### 同步上游：国际版出站指纹跟到 5.12.4（`04a6f267`）
+
+国际侧从 5.11.7 直接跳到 **5.12.4**，内置 CLI 升到 **2.181.0**（与 CN 5.12.3 同号）：
+
+| 项 | 旧 | 新 | 证据 |
+|---|---|---|---|
+| `client_version_global` | 5.11.7 | **5.12.4** | `install-manifest.json` appVersion + `cli/product.json` genieVersion |
+| `cli_version_global` | 2.176.0 | **2.181.0** | `cli/package.json` 的 `@genie/agent-cli` |
+| 授权链接 `version=` | 5.11.7 | **5.12.4** | 官方写自己的包版本（与 UA 同源） |
+
+三处静态交叉：`install-manifest.json` appVersion、`cli/product.json` genieVersion /
+commit / date、`WorkBuddyAI-app.exe` 的 FileVersion/ProductVersion 全是 5.12.4。
+
+UA 形态没变，只换版本号：chat `WorkBuddy/<ver> workbuddy-ai/<ver> CLI/<cli>`、
+RPC `workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`。`X-Client-Product` 仍是
+`applicationName = workbuddy-ai`。
+
+**没有跟的两处**：
+
+1. **国际版 `/v2/report` 三元组**（`59e2205b…` / 1796726880106）：本仓这套指纹
+   有意**不分档**，CN / GL 共用一份 CN 分发包的值。要分档得先决定「GL 上报用哪套值」
+   —— 那是一次独立改动，不夹在跟版里做。
+2. **`checkinUA` 扩到国际版**：上游自己也没做。5.12.4 里签到族覆盖仍是纯版本门限
+   （`isClientVersionAtLeast(ver,5,12,0)`，没有 realm 判断），但 GL 那个值是**完整浏览器
+   UA 串**（含 `Mozilla/… workbuddy-ai/5.12.4 Chrome/…`），静态推不出来，得动态抓包。
+   本仓 `billingUA` 对 GL 发的也是短串形态，与其猜一个不存在的串，不如等实测。
+
+`64d2457d`（对拍门禁把 `x-client-version` 归入版本族）**不适用**：本仓的 parity 门禁
+没有 `versionedHeader` 这套口径，没有红要先修。
+
 ### 同步上游：国内版出站指纹跟到 5.12.3（`6986f7aa`）
 
 整机换到 WorkBuddy 5.12.3 之后，CN 版本段与内置 CLI 段都旧了：
