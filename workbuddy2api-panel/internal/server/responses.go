@@ -1117,23 +1117,116 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 
 func convertUsage(u map[string]any) map[string]any {
 	out := map[string]any{}
-	if v, ok := u["prompt_tokens"]; ok {
+	if v, ok := usageToken(u, "prompt_tokens"); ok {
 		out["input_tokens"] = v
 	}
-	if v, ok := u["completion_tokens"]; ok {
+	if v, ok := usageToken(u, "completion_tokens"); ok {
 		out["output_tokens"] = v
 	}
-	if v, ok := u["total_tokens"]; ok {
+	if v, ok := usageToken(u, "total_tokens"); ok {
 		out["total_tokens"] = v
 	}
-	// ponytail: Responses 客户端的缓存读数在 input_tokens_details.cached_tokens
-	// （Codex 据此显示 cached），上游已在 prompt_tokens_details.cached_tokens 给出。
+	// Responses 客户端的缓存读数在 input_tokens_details.cached_tokens（Codex 据此
+	// 显示 cached），上游通常写在 prompt_tokens_details.cached_tokens，部分渠道只给
+	// 平铺别名。null / 缺键一律按「未观测」处理：不下发，也不补 0——补 0 等于把
+	// 「不知道」伪装成「没命中」。
+	inputDetails := map[string]any{}
+	if c, ok := usageCachedTokens(u); ok {
+		inputDetails["cached_tokens"] = c
+	}
 	if d, ok := u["prompt_tokens_details"].(map[string]any); ok {
-		if c, ok := d["cached_tokens"]; ok {
-			out["input_tokens_details"] = map[string]any{"cached_tokens": c}
+		for k, v := range d {
+			if k != "cached_tokens" && v != nil {
+				inputDetails[k] = v
+			}
 		}
 	}
+	out["input_tokens_details"] = inputDetails
+
+	// output_tokens_details.reasoning_tokens 是 Responses 的规范字段（默认 0）：
+	// 缺了它，客户端会把思考 token 全算进正文。上游两个字段同值都见过：
+	// completion_tokens_details.reasoning_tokens 与顶层 completion_thinking_tokens。
+	outputDetails := map[string]any{"reasoning_tokens": float64(0)}
+	if v, ok := usageReasoningTokens(u); ok {
+		outputDetails["reasoning_tokens"] = v
+	}
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		for k, v := range d {
+			if k != "reasoning_tokens" && v != nil {
+				outputDetails[k] = v
+			}
+		}
+	}
+	out["output_tokens_details"] = outputDetails
 	return out
+}
+
+// usageNum 把 usage 里的计数字段转成非负 float64；null（键存在、值为 nil）、
+// 字符串、负数一律视为「未观测」。只判 `v, ok := m[k]` 会把 nil 当有效值下发，
+// 序列化后就是 "cached_tokens":null —— Codex 按 i64 反序列化 response.completed
+// 时整轮断流（invalid type: null, expected i64）。
+func usageNum(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, n >= 0
+	case float32:
+		return float64(n), n >= 0
+	case int:
+		return float64(n), n >= 0
+	case int64:
+		return float64(n), n >= 0
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && f >= 0
+	}
+	return 0, false
+}
+
+// usageToken 返回 usage 计数字段并保留原值类型（int 仍是 int，float64 仍是
+// float64）：顶层三个 token 字段只做「是不是数字」的过滤，不做类型归一，
+// 免得改掉调用方拿到的类型。
+func usageToken(m map[string]any, key string) (any, bool) {
+	v := m[key]
+	if _, ok := usageNum(v); !ok {
+		return nil, false
+	}
+	return v, true
+}
+
+// usageCachedTokens 按优先级取缓存命中数：
+// prompt_tokens_details.cached_tokens → prompt_cache_hit_tokens →
+// cache_read_input_tokens → cached_tokens。
+// 前一级是 0 时继续看平铺别名（与上游同为「显式 0 也可被更可信的别名覆盖」）；
+// 全都没有才返回 ok=false。
+func usageCachedTokens(u map[string]any) (float64, bool) {
+	best, ok := 0.0, false
+	if d, isMap := u["prompt_tokens_details"].(map[string]any); isMap {
+		best, ok = usageNum(d["cached_tokens"])
+	}
+	if !ok || best == 0 {
+		for _, k := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"} {
+			if v, hit := usageNum(u[k]); hit {
+				best, ok = v, true
+				break
+			}
+		}
+	}
+	return best, ok
+}
+
+// usageReasoningTokens 取思考 token 数：优先
+// completion_tokens_details.reasoning_tokens，为 0/缺省时退
+// completion_thinking_tokens（只认正数）。都没有返回 ok=false，由调用方落 0。
+func usageReasoningTokens(u map[string]any) (float64, bool) {
+	if d, ok := u["completion_tokens_details"].(map[string]any); ok {
+		if v, hit := usageNum(d["reasoning_tokens"]); hit && v > 0 {
+			return v, true
+		}
+	}
+	if v, hit := usageNum(u["completion_thinking_tokens"]); hit && v > 0 {
+		return v, true
+	}
+	return 0, false
 }
 
 func respID(chatID string) string {

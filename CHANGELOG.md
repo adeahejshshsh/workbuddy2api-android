@@ -2,6 +2,47 @@
 
 ## 未发布
 
+### 同步上游：usage 里 cache/思考字段为 null 时不再伪造 0（`888f24c7`）
+
+`convertUsage` 旧实现是 `if c, ok := d["cached_tokens"]; ok` —— 键存在、值为 `nil` 时
+`ok` 仍为 true，于是把 `"cached_tokens": null` 原样下发。Codex 按 `i64` 反序列化
+`response.completed`，遇到 null 直接 **`invalid type: null, expected i64` 整轮断流**。
+
+改成「null / 缺键 = 未观测」：
+
+| 情形 | 旧 | 新 |
+|---|---|---|
+| `cached_tokens: null` | 下发 null（客户端崩） | 不下发该键 |
+| `cached_tokens: 0` | 下发 0 | 下发 0（**量过的未命中**，不是「不知道」） |
+| 只给平铺别名 `prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` | 丢掉 | 按优先级回退取到 |
+| 无 details | 整个 `input_tokens_details` 缺失 | 两个 details 对象恒存在 |
+
+顺带补 `output_tokens_details.reasoning_tokens`（Responses 规范字段，默认 0）：缺了它，
+客户端会把思考 token 全算进正文。取值优先 `completion_tokens_details.reasoning_tokens`，
+为 0/缺省时退顶层 `completion_thinking_tokens`（只认正数）。
+
+顶层三个 token 字段只做「是不是数字」的过滤、**不改原值类型**（int 仍是 int）。
+
+### 同步上游：账号池的状态筛选记住选择（`c3883f64`）
+
+复用 #160 的本机偏好（`wb2api.pref.v1` 的 `accState`）：选过「正常」后刷新/重开保持，
+选回「全部状态」即删键。**首访仍是「全部状态」**——#338 的可见性不动，新浏览器照样先
+看到待重登/封禁号。
+
+空池守卫：`renderAccounts` 会被 5s 轮询用 `d.accounts || []` 调用，一次空快照不能把刚
+恢复的偏好清掉（`lastAccountsList` 为空时不做回退判定）。
+
+### 同步上游：总积分副标题区分「没有请求」与「上游没回积分」（`178da9c4`）
+
+只有 6 张卡、请求数 0、总积分显示「—」时，用户读不出是**没流量**还是**统计缺口**。现在：
+样本数为 0 时，`requests == 0` → 「本区间无请求」；`requests > 0` → 「有请求·上游未回积分」。
+只改副标题文案，数值口径不动。
+
+### 已覆盖，无需再合
+
+`00dd4edd`（时长正则接受裸 `"0"`）：本仓 `DURATION_RE` 早就是
+`/^(0|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+)$/`，`durationBad('0')` 判假。
+
 ### 同步上游：国际版出站指纹跟到 5.12.4（`04a6f267`）
 
 国际侧从 5.11.7 直接跳到 **5.12.4**，内置 CLI 升到 **2.181.0**（与 CN 5.12.3 同号）：
