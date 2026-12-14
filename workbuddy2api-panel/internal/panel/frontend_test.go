@@ -174,7 +174,7 @@ try {
 		t.Fatal(err)
 	}
 	hf.Close()
-	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#config", "#logs", "#packages"} {
+	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#agents", "#config", "#logs", "#packages"} {
 		cmd := nodeCmd(hf.Name(), "app.js")
 		cmd.Dir = "."                                 // 测试工作目录 = internal/panel
 		cmd.Env = append(cmd.Env, "SMOKE_HASH="+hash) // 保留 nodeCmd 设好的 TZ

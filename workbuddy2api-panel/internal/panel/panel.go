@@ -570,6 +570,8 @@ func (p *Panel) routes() {
 	p.route("POST /panel/api/usage/save", p.usageSave)
 	p.route("GET /panel/api/model_probes", p.modelProbes)
 	p.route("GET /panel/api/config", p.getConfig)
+	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
+	p.route("GET /panel/api/agent_config", p.agentConfig)
 	p.route("POST /panel/api/config", p.saveConfig)
 	// 管理员密钥自举（adminkey.go）：不在 panelSensitivePath 里 —— 它的用途恰恰是
 	// 让「还没配 admin_api_key」的部署能把钥匙配进去，否则门锁上、钥匙锁在屋里。
