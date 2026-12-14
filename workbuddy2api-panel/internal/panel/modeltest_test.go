@@ -2,6 +2,8 @@ package panel
 
 import (
 	"encoding/json"
+	"fmt"
+	"regexp"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,12 +20,19 @@ import (
 // 正常路径出站是**裸名**（前缀只决定域提示，不进上游 body）。
 func TestModelTestEndpoint(t *testing.T) {
 	// 本仓没有 useRealmForTest helper：realm 默认值由 config 提供，测试里直接构造即可。
+	// 假上游要照**能力探针**的判据回话（上游 bb963632）：面板「测试」只认
+	// 「Read + 本次随机 token」的 tool_call，只回文本会被判不可用（真实回合会白等）。
+	tokenRe := regexp.MustCompile(`/external/probe-([0-9a-f]+)\.txt`)
 	var gotBody atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody.Store(string(b))
+		token := "deadbeef"
+		if m := tokenRe.FindSubmatch(b); len(m) == 2 {
+			token = string(m[1])
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n"))
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"/external/probe-%s.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n", token)
 	}))
 	defer srv.Close()
 
