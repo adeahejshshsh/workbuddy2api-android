@@ -60,8 +60,8 @@ func TestReserveSoftOffKeepsOldBehaviour(t *testing.T) {
 
 // TestReserveSoftBelowHardLineStillUsesHard 软线配得比硬线**低**时不能放宽：
 // 两者都该按更严的硬线判（软线是「提前停」的线，不是「允许烧更深」的线）。
-// 上游靠 reserve_credits_by_uid 覆盖表达「要烧到底」，本仓没有那个开关，
-// 唯一的行为边界就在这条断言上。
+// 「要烧到底」由账号级覆盖（reserve_credits_by_uid）表达，它压过软线，见
+// TestReserveUIDSoftLineYields。
 func TestReserveSoftBelowHardLineStillUsesHard(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")

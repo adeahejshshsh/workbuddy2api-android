@@ -256,7 +256,7 @@ func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	if modelFree {
 		return false
 	}
-	t := p.reserveThreshold(e.a.Realm())
+	t := p.reserveThresholdFor(e)
 	if !continuation {
 		t = p.reserveSoftThresholdFor(e)
 	}
@@ -938,6 +938,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsRaw:               e.credits,
 		LatencyEWMA:              latencySnapshot(e),
 		ReserveBlocked:           p.reserveBlocked(e, p.modelFreeOf(e, ""), false),
+		ReserveThreshold:         p.reserveThresholdFor(e),
 		Priority:                 p.priorityOf(uid),
 		Share:                    p.shareOf(uid),
 		CreditsExpiring:          e.creditsExpiring,

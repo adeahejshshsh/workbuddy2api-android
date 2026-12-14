@@ -834,11 +834,13 @@ const unlimitedCreditsSentinel int64 = 1 << 40
 //   - 企业版不限量以 credits=1<<40、credits_total=-1 透出，既不该进 available（会变天文
 //     数字），也不该进 quota（直接相加会把总额减掉账号个数）；
 //   - credits_total = 0 是「未知（旧 state / 查询失败）」，同样不该进分母。
-func (h *Handler) poolCreditsSummary() map[string]any {
-	var available, snapshot, quota int64
-	byRealm := map[string]map[string]int64{}
+// creditsSummary 汇总池内积分（available / snapshot / quota）与按域分桶。
+// 与 /status 的 credits 块同一份口径；realm 为空 = 全部，cn/global = 只统计该域。
+// MCP 预检工具复用同一实现，避免两处求和漂移。
+func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64, byRealm map[string]map[string]int64) {
+	byRealm = map[string]map[string]int64{}
 	for _, st := range h.cfg.Pool.List() {
-		// snapshot 保留原样（它就是「诊断对照」：含死钱、含哨兵），其余两项按上面口径清洗。
+		// snapshot 保留原样（诊断对照：含死钱、含哨兵）；available/quota 按口径清洗。
 		avail := st.Credits
 		if avail >= unlimitedCreditsSentinel {
 			avail = 0
@@ -847,22 +849,30 @@ func (h *Handler) poolCreditsSummary() map[string]any {
 		if st.CreditsTotal > 0 {
 			q = st.CreditsTotal
 		}
+		r := st.Realm
+		if r == "" {
+			r = "cn" // 无域账号（占位/旧数据）归国内版，与面板 realm 过滤同口径
+		}
+		if realm != "" && r != realm {
+			continue
+		}
 		available += avail
 		snapshot += st.CreditsRaw
 		quota += q
-		realm := st.Realm
-		if realm == "" {
-			realm = "cn" // 无域账号（占位/旧数据）归国内版，与面板 realm 过滤同口径
-		}
-		agg := byRealm[realm]
+		agg := byRealm[r]
 		if agg == nil {
 			agg = map[string]int64{}
-			byRealm[realm] = agg
+			byRealm[r] = agg
 		}
 		agg["available"] += avail
 		agg["snapshot"] += st.CreditsRaw
 		agg["quota"] += q
 	}
+	return
+}
+
+func (h *Handler) poolCreditsSummary() map[string]any {
+	available, snapshot, quota, byRealm := h.creditsSummary("")
 	return map[string]any{
 		"available": available,
 		"snapshot":  snapshot,

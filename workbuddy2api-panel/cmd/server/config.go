@@ -574,6 +574,11 @@ type Config struct {
 		// ReserveCreditsByRealm 按域覆盖上面的阈值（键 "cn"/"global"，0 = 该域关闭）；
 		// 未写的域回落全局值。
 		ReserveCreditsByRealm map[string]int64 `json:"reserve_credits_by_realm"`
+		// ReserveCreditsByUID 账号级覆盖上面的阈值（对应上游 #68）：键 = uid，值 = 该号
+		// 阈值；0 = 该号允许用到 0（「指定号清仓，其他号留底」）。优先级
+		// uid > reserve_credits_by_realm > reserve_credits；未写的号照旧回落。
+		// 负值/空键视为非法直接剔除（等价未配置）—— 不钳 0：钳 0 会悄悄变成「允许烧穿」。
+		ReserveCreditsByUID map[string]int64 `json:"reserve_credits_by_uid"`
 		// AccountPriority / AccountShare 账号级路由偏好（issue #62），键 = uid。
 		//   account_priority: {"<uid>": 1} 小 = 先消耗；配了的号构成「先烧层」，层内可用时
 		//     其余号不接单，层内烧空/冷却/停牌后自动让位给下一层。
@@ -1552,6 +1557,12 @@ func (c *Config) normalize() error {
 	// 软线负值归零：0 = 关闭 = 新老会话都按硬线判（旧行为）。
 	if c.Pool.ReserveCreditsSoft < 0 {
 		c.Pool.ReserveCreditsSoft = 0
+	}
+	// 账号级保留积分覆盖：空键与负值剔除（0 是合法值：该号允许用到 0）。
+	for uid, v := range c.Pool.ReserveCreditsByUID {
+		if strings.TrimSpace(uid) == "" || v < 0 {
+			delete(c.Pool.ReserveCreditsByUID, uid)
+		}
 	}
 	for k, v := range c.Pool.ReserveCreditsByRealm {
 		if k != "cn" && k != "global" {
