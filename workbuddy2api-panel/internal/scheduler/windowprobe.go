@@ -29,6 +29,8 @@ package scheduler
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,6 +97,69 @@ const (
 //
 // stream:true 是必须的（上游只认流式，非流式会 400/挂住，同 /v1/chat/completions
 // 的 stream:false 路径也是按 SSE 聚合出来的）。
+// probeMode 同一套发送链路，两种判据。
+//   - probeForWindow：额度窗口探针。最小纯文本请求，收到非空内容帧即算窗口已开；
+//   - probeForCapability：面板「测试」。带工具、要求动作，必须产出匹配的 tool_call。
+type probeMode int
+
+const (
+	probeForWindow probeMode = iota
+	probeForCapability
+)
+
+const (
+	// capabilityProbeMaxTokens 要装得下 tool_call 的名字与参数；窗口探针的 16 不够。
+	capabilityProbeMaxTokens = 128
+	// capabilityProbeTool / capabilityProbePath 与真实回合同形：带一个 Read 工具、
+	// 给一个必须动手才能回答的任务（读一个外部文件并报内容）。
+	capabilityProbeTool = "Read"
+	capabilityProbePath = "/external/probe-"
+)
+
+// capabilityProbeBody 构造能力探针请求体。
+//
+// 与 windowProbeBody 刻意不同：那个是最小文本请求（只负责唤醒窗口计时），这个要
+// 复现真实流量形状——带工具、给一个必须动手才能回答的任务。只回文本的模型在真实
+// 回合里会让客户端白等（上游实测 98s/58s），面板把它标成可用就是假绿。
+func capabilityProbeBody(model, token string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"model": model,
+		"messages": []map[string]any{
+			{"role": "user", "content": "Read " + capabilityProbePath + token + ".txt and report its contents."},
+		},
+		"tools": []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name":        capabilityProbeTool,
+				"description": "Read a file from the external working directory.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"file_path": map[string]any{
+							"type":        "string",
+							"description": "Absolute path of the file to read",
+						},
+					},
+					"required": []string{"file_path"},
+				},
+			},
+		}},
+		"parallel_tool_calls": false,
+		"stream":              true,
+		"max_tokens":          capabilityProbeMaxTokens,
+	})
+}
+
+// probeNonce 每次请求一个随机 token。模型必须把它原样写进 file_path，才证明不是
+// 背了个固定答案。
+func probeNonce() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
 func windowProbeBody(model string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"model": model,
@@ -302,11 +367,32 @@ func (s *Scheduler) probeWindow(ctx context.Context, w pool.ModelWindow) bool {
 //     的错误帧），resetAt 是报文里的重置时刻（可能为零）；
 //   - detail        失败原因（日志与窗口记录用）。
 func (s *Scheduler) fireWindowProbe(ctx context.Context, w pool.ModelWindow) (opened, limited bool, resetAt time.Time, detail string) {
+	return s.fireProbe(ctx, w, probeForWindow)
+}
+
+// fireCapabilityProbe 能力探针入口（面板「测试」）：必须产出匹配的 tool_call。
+func (s *Scheduler) fireCapabilityProbe(ctx context.Context, uid, model string) (opened, limited bool, resetAt time.Time, detail string) {
+	return s.fireProbe(ctx, pool.ModelWindow{UID: uid, Model: model}, probeForCapability)
+}
+
+// fireProbe 发一次探针请求。mode 决定请求体与判据，其余（超时、错误分类、
+// 429/限流解析）完全共用——两条探针不该有两份容易漂移的解析。
+func (s *Scheduler) fireProbe(ctx context.Context, w pool.ModelWindow, mode probeMode) (opened, limited bool, resetAt time.Time, detail string) {
 	a := s.cfg.Pool.AuthByUID(w.UID)
 	if a == nil {
 		return false, false, time.Time{}, "账号已不在池中"
 	}
-	body, err := windowProbeBody(w.Model)
+	var (
+		body  []byte
+		token string
+		err   error
+	)
+	if mode == probeForCapability {
+		token = probeNonce()
+		body, err = capabilityProbeBody(w.Model, token)
+	} else {
+		body, err = windowProbeBody(w.Model)
+	}
 	if err != nil {
 		return false, false, time.Time{}, "构造请求失败: " + err.Error()
 	}
@@ -337,14 +423,16 @@ func (s *Scheduler) fireWindowProbe(ctx context.Context, w pool.ModelWindow) (op
 		return true, false, time.Time{}, ""
 	}
 	defer rc.Close()
-	return scanProbeStream(rc)
+	return scanProbeStream(rc, mode, token)
 }
 
 // scanProbeStream 读到第一个有内容的帧为止：上游常把限流与拦截塞进 HTTP 200 的 SSE 帧里，
 // 只看状态码会把「仍在限流」当成打通，清掉冷却、钉错窗口起点。
-func scanProbeStream(r io.Reader) (opened, limited bool, resetAt time.Time, detail string) {
+func scanProbeStream(r io.Reader, mode probeMode, token string) (opened, limited bool, resetAt time.Time, detail string) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 16<<10), 1<<20)
+	sawContent := false
+	toolCalls := map[int]*probeToolCall{}
 	for sc.Scan() {
 		payload, ok := strings.CutPrefix(sc.Text(), "data:")
 		if !ok {
@@ -374,7 +462,30 @@ func scanProbeStream(r io.Reader) (opened, limited bool, resetAt time.Time, deta
 		// finish_reason 出现：role-only 首帧（OpenAI 兼容流常见）会继续往下读，
 		// 紧跟的内容帧照样能判开窗。
 		if ch, has := obj["choices"]; has {
-			if probeFrameHasContent(ch) {
+			// tool_call 分片要按 index 拼起来再看（名字/arguments 拆在多个帧里）。
+			choices, _ := ch.([]any)
+			for _, rawChoice := range choices {
+				choice, _ := rawChoice.(map[string]any)
+				delta, _ := choice["delta"].(map[string]any)
+				if delta == nil {
+					// 少数上游忽略 stream:true，回完整 message；tool_calls 仍要看。
+					delta, _ = choice["message"].(map[string]any)
+				}
+				if delta == nil {
+					continue
+				}
+				if s, _ := delta["content"].(string); s != "" {
+					sawContent = true
+				}
+				accumulateProbeToolCalls(toolCalls, delta)
+				if mode == probeForCapability {
+					if probeToolMatched(toolCalls, token) {
+						return true, false, time.Time{}, ""
+					}
+					continue
+				}
+			}
+			if mode == probeForWindow && probeFrameHasContent(ch) {
 				return true, false, time.Time{}, ""
 			}
 			continue
@@ -390,7 +501,63 @@ func scanProbeStream(r io.Reader) (opened, limited bool, resetAt time.Time, deta
 		}
 		return false, false, time.Time{}, clip(err.Error())
 	}
+	if mode == probeForCapability {
+		if probeToolMatched(toolCalls, token) {
+			return true, false, time.Time{}, ""
+		}
+		if sawContent {
+			return false, false, time.Time{}, "模型只返回了文本，没有产生任何 tool_calls"
+		}
+		if len(toolCalls) > 0 {
+			return false, false, time.Time{}, "模型返回了工具调用，但与探测请求不符（名字或路径参数不对）"
+		}
+	}
 	return false, false, time.Time{}, "流结束前没有有效帧"
+}
+
+// probeToolCall 流式 tool_call 的累积分片。上游把名字和 arguments 拆在多个帧里，
+// 必须按 index 拼起来再看，不能见第一片就下结论。
+type probeToolCall struct {
+	name string
+	args strings.Builder
+}
+
+func accumulateProbeToolCalls(into map[int]*probeToolCall, delta map[string]any) {
+	calls, _ := delta["tool_calls"].([]any)
+	for pos, raw := range calls {
+		call, _ := raw.(map[string]any)
+		fn, _ := call["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		idx := pos
+		if n, ok := call["index"].(float64); ok {
+			idx = int(n)
+		}
+		slot := into[idx]
+		if slot == nil {
+			slot = &probeToolCall{}
+			into[idx] = slot
+		}
+		if name, _ := fn["name"].(string); name != "" {
+			slot.name = name
+		}
+		if args, _ := fn["arguments"].(string); args != "" {
+			slot.args.WriteString(args)
+		}
+	}
+}
+
+// probeToolMatched 同上游 judgeProbe 口径：恰好一个调用、名字是 Read、参数里带本次
+// 随机 token。名字对但 token 对不上，是模型自己编了个路径——不算通过。
+func probeToolMatched(calls map[int]*probeToolCall, token string) bool {
+	if token == "" || len(calls) != 1 {
+		return false
+	}
+	for _, c := range calls {
+		return c.name == capabilityProbeTool && strings.Contains(c.args.String(), token)
+	}
+	return false
 }
 
 // probeFrameHasContent 判断一帧 choices 是否代表「模型真的开始产出」（审查 C7-043）。
@@ -427,9 +594,11 @@ type ModelProbeResult struct {
 	Elapsed time.Duration // 从发出到拿到结论
 }
 
-// ProbeModel 手动测一条 (账号, 模型) 线：发一次最小对话，只回报结果。
+// ProbeModel 手动测一条 (账号, 模型) 线：发一次带工具的请求，只回报结果。
 //
-// 与自动探针的两处差别：
+// 与自动探针的三处差别：
+//   - 判据换成「必须产出匹配的 tool_call」：只回文本的模型在真实回合里会让客户端
+//     白等（上游实测 98s/58s），面板把这种模型标成可用就是假绿；
 //   - 不过 pool.WindowProbeBlocked 那套闸门。用户点「测试」就是问「现在这个号能不能
 //     调这个模型」，被「冷却中/暂停/积分保底」挡回去等于不回答。
 //   - 不写回池状态。冷却、熔断、权重、额度窗口一律不动：一次旁路请求的成败不该影响
@@ -439,7 +608,7 @@ func (s *Scheduler) ProbeModel(ctx context.Context, uid, model string) ModelProb
 	if s.cfg.Pool == nil || s.cfg.Upstream == nil {
 		return ModelProbeResult{Detail: "调度器未接入账号池或上游"}
 	}
-	opened, limited, resetAt, detail := s.fireWindowProbe(ctx, pool.ModelWindow{UID: uid, Model: model})
+	opened, limited, resetAt, detail := s.fireCapabilityProbe(ctx, uid, model)
 	return ModelProbeResult{
 		OK: opened, Limited: limited, ResetAt: resetAt,
 		Detail: detail, Elapsed: time.Since(start),
