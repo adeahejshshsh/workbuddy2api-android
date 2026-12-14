@@ -29,6 +29,11 @@ import (
 // 否则一条请求就能把归档行撑大。截断只影响展示，不影响请求处理。
 const maxUserAgentLen = 200
 
+// maxConversationKeyLen 归档里保留的会话键字节上限。键可能是客户端自由文本
+// （prompt_cache_key），不截断会让一条请求撑大归档行；截断只影响归集粒度，不影响
+// 请求处理。按字节切必须走 logfmt.Truncate，否则中文键会被切成乱码。
+const maxConversationKeyLen = 128
+
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
 
@@ -81,6 +86,11 @@ type chatStat struct {
 	hasCache  bool
 	// budget 日预算/突发积分/缓存率闸的记账点（见 done）；nil = 不记账。
 	budget *dailyBudget
+
+	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
+	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
+	convKey    string
+	convSource string
 
 	// 调用来源（客户端 IP / User-Agent）。空 = 未采集（logging.request_client_info
 	// 关闭，或非 chat 路径），展示层一律以 "-" 兜底。
@@ -752,6 +762,8 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.Model = s.model
 		e.ModelEff = s.modelEff
 		e.Realm = s.realm
+		e.ConversationKey = logfmt.Truncate(s.convKey, maxConversationKeyLen)
+		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts

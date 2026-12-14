@@ -151,6 +151,14 @@ type Panel struct {
 	// atomic 而非 cfg 字段：面板保存配置后立刻生效，不用重启；0 = 回落 1。
 	growthConc atomic.Int64
 
+	// convMu/convCache* 对话归集的短 TTL 缓存（usage_conversations.go 同款用途）：
+	// 归集要读整个归档（上限 100MB），面板却是秒级轮询；没有缓存等于每轮都读一遍。
+	// 键含窗口与 limit，TTL 见 convCacheTTL。
+	convMu       sync.Mutex
+	convCacheKey string
+	convCacheAt  time.Time
+	convCache    *reqlog.ConversationReport
+
 	// jobMu/taskJobs 账号级后台任务作业记录（taskjobs.go）：每账号一条最新作业，
 	// 落盘到 state 同目录。nil = 未启动（测试/嵌入用法），所有 hook 自动跳过。
 	jobMu    sync.Mutex
@@ -570,6 +578,8 @@ func (p *Panel) routes() {
 	p.route("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.route("GET /panel/api/usage", p.usage)
 	p.route("POST /panel/api/usage/save", p.usageSave)
+	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
+	p.route("GET /panel/api/usage/conversations", p.usageConversations)
 	p.route("GET /panel/api/model_probes", p.modelProbes)
 	p.route("GET /panel/api/config", p.getConfig)
 	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
@@ -1911,6 +1921,58 @@ func parseTimeParam(v string) time.Time {
 }
 
 // usageSave 立即把内存中的用量桶落盘（正常由后台 30s 防抖刷新负责）。
+// convCacheTTL 对话归集缓存的存活时间。面板 5 秒轮询一次，而归集要按文件从新到旧
+// 读归档（默认预算 32MB）；缓存把「每轮一次全量扫描」压成「TTL 内最多一次」。
+const convCacheTTL = 5 * time.Second
+
+// usageConversations 返回按会话键归集的用量：一次对话花了多少。
+//
+// 只读、扫请求归档，受归档保留期与扫描预算限制（见 reqlog.Conversations）。
+// limit 默认 50、最大 200；支持 account / model / from / to 过滤，与 request_logs
+// 同口径。归档关闭时 enabled=false + 空列表：前端据此显示「不可用」，而不是
+// 「没有对话」。
+func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	// 缓存键用原始查询串而不是解析后的时间：解析会丢掉「非法参数」与「没给参数」
+	// 的区别（两者归一到同一份结果没问题，但缓存键跟着解析值走会多算/少算）。
+	cacheKey := strings.Join([]string{
+		strconv.Itoa(limit), q.Get("account"), q.Get("model"), q.Get("from"), q.Get("to"),
+	}, "\x00")
+	p.convMu.Lock()
+	if p.convCache != nil && p.convCacheKey == cacheKey && time.Since(p.convCacheAt) < convCacheTTL {
+		rep := *p.convCache
+		p.convMu.Unlock()
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	p.convMu.Unlock()
+
+	rep, err := p.cfg.RequestLog.Conversations(reqlog.Filter{
+		Account: q.Get("account"),
+		Model:   q.Get("model"),
+		From:    parseTimeParam(q.Get("from")),
+		To:      parseTimeParam(q.Get("to")),
+	}, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.convMu.Lock()
+	p.convCache, p.convCacheKey, p.convCacheAt = &rep, cacheKey, time.Now()
+	p.convMu.Unlock()
+	writeJSON(w, http.StatusOK, rep)
+}
+
 func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Usage == nil {
 		writeErr(w, http.StatusNotImplemented, "usage recorder not available")

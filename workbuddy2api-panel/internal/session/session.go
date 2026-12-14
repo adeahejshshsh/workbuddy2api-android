@@ -726,6 +726,13 @@ func hasUserIDKey(obj map[string]any) bool {
 // 即便客户端恰好传了形如 "d-<hex>" 的显式 id 也不至于与派生键混淆（显式 id 优先返回）。
 const derivedKeyPrefix = "d-"
 
+// IsDerivedKey 报告 key 是不是 DeriveCacheKey（内部 deriveKey）产出的内容派生键（d- 前缀）。
+// 归档的对话归集要标来源：派生键是网关按内容推测的，不能和客户端声明的会话键混成
+// 一类 —— 同一句开场白开两个对话会被并成一笔，面板得能看出这一点。
+func IsDerivedKey(key string) bool {
+	return strings.HasPrefix(key, derivedKeyPrefix)
+}
+
 // DeriveCacheKey 仅供 prompt_cache_key / X-Conversation-ID 的会话段使用：与
 // ExtractKey 的第 6 项同源（system + 首条 user 的哈希），但**不设 user_id 闸**。
 //
