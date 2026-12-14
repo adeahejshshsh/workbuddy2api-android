@@ -339,6 +339,13 @@ type Config struct {
 	Cn struct {
 		ChatBase    string `json:"chat_base"`
 		BillingBase string `json:"billing_base"`
+		// BillingFallback 主域 401 时的备用 billing 主机序列（顺序即重试顺序，上游 #360）。
+		//
+		// **默认空 = 不换域**：把用户 token 发到另一台官方主机属于凭证外发，不该由程序
+		// 替运维决定；需要时显式填，例如 ["https://www.codebuddy.cn", "https://copilot.tencent.com"]。
+		// 只在 realm=cn、且主域返回「401 + session 失效」时才会走到；显式配了 billing_base
+		//（自建/反代）时本条被忽略 —— 备用域是官方站点，不能发给没被选中的主机。
+		BillingFallback []string `json:"billing_fallback"`
 	} `json:"cn"`
 
 	Upstream struct {

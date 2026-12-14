@@ -355,13 +355,8 @@ func main() {
 	up.GlobalEnabled = cfg.Global.Enabled
 	up.ChatBaseGlobal = cfg.Global.ChatBase
 	up.BillingBaseGlobal = cfg.Global.BillingBase
-	// 国内版 base 覆盖（上游 PR #220）：空则保持内置默认，不覆盖。
-	if cfg.Cn.ChatBase != "" {
-		up.ChatBaseCN = cfg.Cn.ChatBase
-	}
-	if cfg.Cn.BillingBase != "" {
-		up.BillingBaseCN = cfg.Cn.BillingBase
-	}
+	// 国内版 base 覆盖（上游 PR #220 / #360）。
+	applyCNBase(up, cfg)
 	auth.SetGlobalEnabled(cfg.Global.Enabled)
 	// model.json 本地缓存接线（context_length/max_output_tokens 四级查找链第 3 级）：
 	// 数据目录与 state.json 同风格（Docker volume 持久化路径）。首次缺失/损坏自动
@@ -1209,6 +1204,24 @@ func normalizeForCompare(raw []byte, orig map[string]any) map[string]any {
 	return fillUnknownKeys(norm, orig)
 }
 
+// applyCNBase 把 config 里的国内版 base 与换域候选写进上游 client。
+//
+// 顺序有意义：**先**写换域候选，**再**写显式 billing_base —— 运维显式指定 base
+//（自建/反代/改指 codebuddy.cn）时必须关掉换域：备用域是官方站点，不能让用户的 token
+// 被发到一台他没选中的主机上。空 base 保持内置默认，不覆盖。
+func applyCNBase(up *upstream.Client, cfg *Config) {
+	if cfg.Cn.ChatBase != "" {
+		up.ChatBaseCN = cfg.Cn.ChatBase
+	}
+	if len(cfg.Cn.BillingFallback) > 0 {
+		up.BillingFallbackCN = cfg.Cn.BillingFallback
+	}
+	if cfg.Cn.BillingBase != "" {
+		up.BillingBaseCN = cfg.Cn.BillingBase
+		up.BillingFallbackCN = nil
+	}
+}
+
 func restartRequiredFields(prev, next map[string]any) []string {
 	// 这些字段在进程内被监听地址/HTTP client/目录句柄等装配期对象捕获，改完必须重启。
 	keys := []string{
@@ -1227,6 +1240,7 @@ func restartRequiredFields(prev, next map[string]any) []string {
 		// 手工凭证表本身热生效（见 saveConfig）。
 		"features.three_d_auto_token",
 		"cn.chat_base", "cn.billing_base", // base 在启动时注入（上游 PR #220）
+		"cn.billing_fallback", // 换域候选同样只在装配期写进上游 client（上游 #360）
 		"models.hidden",        // 列表过滤与点名拒绝在 Handler 构造时快照（上游 PR #225）
 		"models.allowed",       // 同上（issue #68）
 		"upstream.dns_servers", // Dialer 在启动时构造（上游 PR #144）

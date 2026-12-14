@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -47,6 +48,60 @@ func (c *Client) billingJSONRawCtx(ctx context.Context, a *auth.Auth, method, pa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 换域（上游 #360）：只在「主域 401 + 判 session 失效」时按候选顺序再试。
+	// 请求体是 io.Reader 只能用一次，所以每次尝试都重新构造（见 billingJSONAt）。
+	bases := c.billingBases(a)
+	var (
+		env apiEnvelope
+		raw []byte
+		err error
+	)
+	for i, base := range bases {
+		env, raw, err = c.billingJSONAt(ctx, a, base, method, path, body)
+		if err == nil || i == len(bases)-1 || !isBillingUnauthorized(err) {
+			return env, raw, err
+		}
+		log.Printf("WARN: [upstream] billing %s 在主域 %s 判 401 会话失效，换域重试 %s",
+			path, base, bases[i+1])
+	}
+	return env, raw, err
+}
+
+// billingBases 返回一次 billing 调用的 base 候选：主域在前，CN 备用域按配置顺序在后。
+// global realm 不参与（其 base 由账号 domain / BillingBaseGlobal 决定，没有换域证据）；
+// 主域已在候选里出现过的（例如运维把 billing_base 指到 codebuddy.cn）不再重复试。
+func (c *Client) billingBases(a *auth.Auth) []string {
+	// 主域也去尾斜杠：否则 "https://x.cn/" + "/v2/report" 会拼成双斜杠，且去重比较
+	// 与 fallback 里的写法不一致（同一台主机被当成两台）。
+	key := func(base string) string { return strings.TrimRight(strings.TrimSpace(base), "/") }
+	primary := key(c.billingBase(a))
+	if c.globalOn(a) || len(c.BillingFallbackCN) == 0 {
+		return []string{primary}
+	}
+	out := make([]string, 0, 1+len(c.BillingFallbackCN))
+	seen := map[string]bool{primary: true}
+	out = append(out, primary)
+	for _, b := range c.BillingFallbackCN {
+		b = key(b)
+		if b == "" || seen[b] {
+			continue
+		}
+		seen[b] = true
+		out = append(out, b)
+	}
+	return out
+}
+
+// isBillingUnauthorized 报告错误是否为「401 + 判 session 失效」——换域唯一认的形态。
+// 只认 ErrSessionDead：401 带 11140/14017 等业务码已被 Classify 归 ErrAccountFault，
+// 那是账号自己的判决，换域没有证据能改变它。
+func isBillingUnauthorized(err error) bool {
+	var ue *Error
+	return errors.As(err, &ue) && ue.Status == http.StatusUnauthorized && ue.Kind == ErrSessionDead
+}
+
+// billingJSONAt 向**指定** base 发一次 billing 请求（不换域、不换路径）。
+func (c *Client) billingJSONAt(ctx context.Context, a *auth.Auth, base, method, path string, body any) (apiEnvelope, []byte, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -55,11 +110,16 @@ func (c *Client) billingJSONRawCtx(ctx context.Context, a *auth.Auth, method, pa
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.billingBase(a)+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rdr)
 	if err != nil {
 		return apiEnvelope{}, nil, err
 	}
 	c.BillingHeaders(req, a)
+	// 换到备用域时把 X-Domain 改成**实际请求**的主机名：BillingHeaders 只在账号没写
+	// domain 时回落主域主机名，拿主域名去打备用域是自相矛盾的形态（真机发给谁就写谁）。
+	if base != strings.TrimRight(strings.TrimSpace(c.billingBase(a)), "/") {
+		req.Header.Set("X-Domain", hostOf(base, ""))
+	}
 	return c.doJSONRaw(req)
 }
 

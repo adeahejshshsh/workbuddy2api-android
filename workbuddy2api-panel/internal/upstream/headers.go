@@ -747,6 +747,21 @@ func ExtractClientIP(r *http.Request) string {
 	return ""
 }
 
+// hostOf 取 base 的主机名（scheme:// 与路径都去掉）；空 base 回 fallback。
+// 用于换域时改写 X-Domain：真机发给谁就写谁。
+func hostOf(base, fallback string) string {
+	if i := strings.Index(base, "://"); i >= 0 {
+		base = base[i+3:]
+	}
+	if i := strings.IndexByte(base, '/'); i >= 0 {
+		base = base[:i]
+	}
+	if base == "" {
+		return fallback
+	}
+	return base
+}
+
 // BillingHeaders billing 接口请求头。
 // UA 语义：默认**不设置**（保持现状，Go 客户端自带默认 UA）；仅当显式配置
 // c.UserAgent 非空才覆盖——避免默认路径给 billing 引入新的 UA 指纹。
