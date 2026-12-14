@@ -489,6 +489,8 @@ func main() {
 		AllowlistEnabled: false,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		BareRealm:        cfg.Models.BareRealm,
+		// 模型路由（models.routes，对齐上游 #20）：默认空 = 不路由。
+		ModelRoutes: cfg.Models.Routes,
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
 		ModelFallback:          cfg.Pool.ModelFallback,
 		ThinkingEnabled:        cfg.Thinking.Enabled,
@@ -680,6 +682,7 @@ func main() {
 		ModelsAllowed:                 cfg.Models.Allowed, // 模型白名单（issue #68）
 		ModelsHidden:                  cfg.Models.Hidden,  // 模型黑名单（上游 PR #225）
 		ModelsAliases:                 cfg.Models.Aliases, // 模型名映射（issue #30）
+		ModelsRoutes:                  cfg.Models.Routes,  // 模型路由（models.routes，上游 #20）
 		Panel:                         pn,
 		Live:                          live,
 		Usage:                         rec,
@@ -1088,6 +1091,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelFallback: newCfg.Pool.ModelFallback,
 		ModelAliases:  livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		BareRealm:     newCfg.Models.BareRealm,
+		// 模型路由热生效：面板保存即重建快照。
+		ModelRoutes: newCfg.Models.Routes,
 		HiddenModels:  livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
 		ThinkingEnabled:        newCfg.Thinking.Enabled,

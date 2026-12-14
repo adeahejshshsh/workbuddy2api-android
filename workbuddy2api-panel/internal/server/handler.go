@@ -98,6 +98,10 @@ type Config struct {
 	// 运行时用 livecfg.NormalizeModelAliases 归一化后查（Live 为 nil 的裸用路径也走这里）。
 	ModelsAliases []string
 
+	// ModelsRoutes 模型路由原始条目（config models.routes，对齐上游 #20；Live 为 nil
+	// 的裸用/测试路径由 routeModelTarget 回落到这里）。切片与配置共享，只读。
+	ModelsRoutes []livecfg.ModelRoute
+
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
 	Panel http.Handler
@@ -214,6 +218,7 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		ToolOnlyRescue:        h.cfg.ToolOnlyRescue,
 		ThreeDEnabled:         h.cfg.ThreeDEnabled,
 		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
+		ModelRoutes:           h.cfg.ModelsRoutes,
 	}
 }
 
@@ -1273,6 +1278,11 @@ func (h *Handler) modelList() []map[string]any {
 	// 不列出来客户端就发现不了。与出图条目同形态：纯附加字段，不改既有条目。
 	out = append(out, h.paidVariantEntries()...)
 	disambiguatePromoNames(out)
+	// 精确路由名透出（对齐上游 #20）：match 不含通配、规则确实命中、且目标条目在
+	// 本次可见列表里时，克隆目标条目、以 match 为 id 列出并附 routed_to。客户端只认
+	// /v1/models 来发现模型名，配了路由却不列等于「配了没人知道」。通配规则不列
+	// （`glm-*` 这种字符串点不了名）；目标不可见时也不列，免得给出点了必 400 的名字。
+	out = h.routedModelEntries(out)
 	return out
 }
 
@@ -1621,8 +1631,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// realm 也按目标重解析（别名值可带前缀跨域指向）。放在 hidden 检查**之前**：
 	// 别名不能绕过黑名单，映射后的目标仍会被下面的 modelHidden 拦下。
 	// aliasEcho 非空 = 本请求走了映射，响应侧把 model 覆写回客户端原发名。
+	// models.routes 模型路由（对齐上游 #20）：把客户端发的裸模型名按规则改到指定
+	// 域/模型。只吃裸名请求——客户端写了 cn:/global: 前缀就是点名，路由不介入
+	// （与 bare_realm 同一条不变量）；空 model 回落出的 "auto" 也不接管，否则没写
+	// model 的客户端会被规则改到别的模型上。
+	//
+	// 放在 aliases 之前、命中后整段跳过别名：两套映射同时生效时「先改名还是先改道」
+	// 在 map 无序 + 通配下无法自解释，运维看到的规则和实际出站会对不上。
+	// 路由不改写别名的 aliasEcho：routes 是运维改道，响应 model 按上游实际值返回
+	// （与 aliases 的「回显客户端原名」语义不同，见 routeModelTarget 注释）。
+	routed := false
+	if bareFromClient && bareModel != "auto" {
+		if target, ok := h.routeModelTarget(bareModel); ok && target != "" {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			var obj map[string]any
+			if dec.Decode(&obj) == nil {
+				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
+					obj["model"] = target
+					if nb, merr := marshalNoEscape(obj); merr == nil {
+						body = nb
+						realm, bareModel = resolveModel(target)
+						routed = true
+						log.Printf("INFO: [server] model route applied: %s -> %s", logName, logModel(target))
+					}
+				}
+			}
+		}
+	}
 	aliasEcho := ""
-	if target, ok := h.modelAlias(realm, bareModel); ok && target != "" {
+	if !routed {
+		if target, ok := h.modelAlias(realm, bareModel); ok && target != "" {
 		// UseNumber + 不转义 HTML（review #2）：改写别名不该顺手改写整份 body 的
 		// 数字精度与转义形态。
 		dec := json.NewDecoder(bytes.NewReader(body))
@@ -1638,6 +1677,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					log.Printf("INFO: [server] model alias applied: %s -> %s", logName, logModel(target))
 				}
 			}
+		}
 		}
 	}
 	if h.modelHidden(realm, bareModel) {
@@ -1668,7 +1708,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 裸名域偏好（issue #320）：客户端发的是裸名、别名也没接管时，按
 	// models.bare_realm 重选域。默认档（空/cn）原样返回 cn，行为零变化；
 	// 选出 global 时出站 body 剥前缀后上游只认裸名，不受影响。
-	if bareFromClient && aliasEcho == "" {
+	if bareFromClient && aliasEcho == "" && !routed {
 		realm = h.bareRealmRoute(bareModel)
 	}
 	// poolQuotaPair 判定「这次降级是不是 4.1-flash → v4-flash 那条跨档线」。

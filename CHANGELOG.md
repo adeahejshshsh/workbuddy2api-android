@@ -2,6 +2,44 @@
 
 ## 未发布
 
+### 同步上游：`models.routes` 有序模型路由表（`650aa12b`）
+
+与 `models.aliases` 的分工是这次要记住的重点：
+
+| | aliases | routes |
+|---|---|---|
+| 语义 | 改名（客户端名 → 真实名） | **改道**（运维把裸名钉到某域/某模型） |
+| 命中顺序 | 无序 map | **数组顺序，首条命中** |
+| 响应 `model` | 回显客户端原名 | 按上游实际值返回 |
+| 同时配置 | — | **routes 优先**（命中即跳过 aliases） |
+
+规则语义：
+
+- `match` 只对**裸名**匹配（客户端写 `cn:`/`global:` 前缀就是点名，路由不介入；
+  空 model 回落出的 `auto` 也不接管），`*` / `?` 通配、大小写不敏感。
+- `target` 可带 `cn:` / `global:` 锁域，不带则只换名、域按现状。
+- `override_catalog=false`（缺省）：**目录里已有的同名模型不劫持**；目录未知时也
+  不动 —— 判断不了就不改，否则上游目录探测故障期间一条 `*` 会把整池请求打到规则
+  目标上。`true` 才强制改写（把裸名钉到指定渠道）。
+
+配置面在保存时就校验（`normalizeModelRoutes`），写错点名第几项：`match`/`target`
+不能空、`target` 不能带通配、`match` 不能带域前缀（永远命中不了，锁渠道请写
+`target`）、`target` 前缀只认 `cn:`/`global:` 且后面必须有模型名。
+
+`/v1/models` 会**透出精确路由名**：只列「match 不含通配 + 规则确实命中 + 目标在本次
+可见列表里」的规则，克隆目标条目、`id` 换成 match、附 `routed_to`。客户端只认
+`/v1/models` 来发现模型名，配了不列等于「配了没人知道」；通配规则不列（`glm-*`
+这种字符串点不了名），客户端名被 hidden 时也不列（目标可见 ≠ 允许用它点名）。
+
+**落点**：`livecfg.Snapshot.ModelRoutes`（含切片克隆，防调用方 append 改到底层数组）→
+`Handler.Config.ModelsRoutes` / `loadLive()` → `chatCompletions`（在 aliases 之前，
+命中后 `routed=true` 并跳过别名与 `bare_realm`）→ `modelList()` 追加路由条目。
+启动装配与面板保存两处都接线（热生效）。
+
+测试：`routeModelTarget` 命中表（精确/通配/大小写/锁域/不命中）、`override_catalog=false`
+的目录门（目录未知时不动）、`routedModelEntries`（精确才列、hidden 不列、目标不可见
+不列、既有条目不改写）、配置校验 7 种坏值。
+
 ### 同步上游：`retryable:false` 只给自家窗口停车（`2fab825d`）
 
 429 的额度窗口此前不分来源：上游 6004/6000（**模型级**限流，换个模型就能继续跑）也带
