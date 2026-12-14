@@ -58,3 +58,52 @@ func TestChatStickyBindsUserIDOnlyClientByDerivedKey(t *testing.T) {
 		t.Fatalf("绑定键应为派生键 %q，got %v", derived, binds)
 	}
 }
+
+// TestChatStickySurvivesCompactionWithSessionHeader 压缩前/后 body 的 system 与首条
+// user 都变了，但同一 X-BuddyHub-Session-ID 必须落同一账号、且绑定键就是头派生键。
+//
+// 本仓差异：会话键带 caller 作用域（ExtractKeyWithHeaderScoped），这里请求不带
+// caller 标识头，作用域为空，所以键就是纯头派生键。
+func TestChatStickySurvivesCompactionWithSessionHeader(t *testing.T) {
+	const sid = "sess-1"
+	before := `{"model":"glm-5.2","messages":[{"role":"system","content":"sys-v1"},{"role":"user","content":"旧问题"}]}`
+	after := `{"model":"glm-5.2","messages":[{"role":"system","content":"sys-v2（压缩摘要）"},{"role":"user","content":"[摘要] 旧问题的要点"}]}`
+
+	st := newBindStore()
+	sess := session.New(session.Config{
+		TTL:       time.Minute,
+		Store:     st,
+		Available: func() []string { return []string{"a", "b"} },
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "a", AccessToken: "at-a", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "b", AccessToken: "at-b", ExpiresAt: 9999999999},
+	)
+	var seen []string
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		seen = append(seen, authz)
+		return 200, sseOK, true
+	})
+	h := NewHandler(Config{Pool: p, Upstream: up, Session: sess, SoftCooldown: time.Minute})
+
+	for i, body := range []string{before, after} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set(session.SessionHeader, sid)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("第 %d 次 code=%d body=%s", i+1, rec.Code, rec.Body)
+		}
+	}
+	if len(seen) < 2 || seen[0] != seen[len(seen)-1] {
+		t.Fatalf("压缩前后应落同一账号，got %v", seen)
+	}
+	binds := st.LoadBinds()
+	if len(binds) != 1 {
+		t.Fatalf("应只有一条头派生绑定，got %v", binds)
+	}
+	want := session.ExtractKeyWithHeaderScoped([]byte(after), sid, "")
+	if _, ok := binds[want]; !ok {
+		t.Fatalf("绑定键应为 %q，got %v", want, binds)
+	}
+}
