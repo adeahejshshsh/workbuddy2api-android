@@ -1903,7 +1903,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话键按调用方隔离（审查 A5）：显式 conversation_id / prompt_cache_key 也带命名空间，
 	// 否则任一客户端复用他人的 id 即可把受害者会话钉到自己选的账号。未配 key 的部署
 	// （无租户边界）保持原值。
-	sessKey := session.ExtractKeyScoped(body, h.callerPrint(r))
+	sessKey := session.ExtractKeyWithHeaderScoped(body, r.Header.Get(session.SessionHeader), h.callerPrint(r))
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存
@@ -4711,23 +4711,47 @@ const wafCooldownBase = 60 * time.Second
 // writeOpenAIErrorHint 同 writeOpenAIError，另在 error 对象上附加
 // error.gateway_hint（hint 为空串时不带字段——未覆盖形态不编造）。
 // message 仍是上游原文透传（hint 只做并列补充，绝不替换/包装 message）。
-func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
+// writeOpenAIErrorHint 同 writeOpenAIError，另在 error 对象上附加 gateway_hint。
+//
+// extra 可选（最多一个）：长时间额度窗口的 retryable/reset_at 这类结构化字段。
+// 用变参而不是再造一个函数，是为了不惊动三十多个既有调用点。
+func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string, extra ...map[string]any) {
+	ex := firstErrorExtra(extra)
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
-		k.writeErrorFrame(status, "api_error", code, msg, hint)
+		k.writeErrorFrameExtra(status, "api_error", code, msg, hint, ex)
 		return
 	}
-	if hint == "" {
+	e := map[string]any{
+		"message": msg,
+		"type":    "api_error",
+		"code":    code,
+	}
+	if hint != "" {
+		e["gateway_hint"] = hint
+	}
+	mergeErrorExtra(e, ex)
+	if len(e) == 3 { // 只有核心三字段时走原函数，保持字节级既有形态
 		writeOpenAIError(w, status, code, msg)
 		return
 	}
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"message":      msg,
-			"type":         "api_error",
-			"code":         code,
-			"gateway_hint": hint,
-		},
-	})
+	writeJSON(w, status, map[string]any{"error": e})
+}
+
+// firstErrorExtra 取 write*Error 的可选扩展字段（变参最多一个；多余参数忽略）。
+func firstErrorExtra(extra []map[string]any) map[string]any {
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra[0]
+}
+
+// mergeErrorExtra 把扩展字段并入 error 对象：同名键以既有字段为准（核心字段不可覆盖）。
+func mergeErrorExtra(e, extra map[string]any) {
+	for k, v := range extra {
+		if _, exists := e[k]; !exists {
+			e[k] = v
+		}
+	}
 }
 
 // hasImagePart 报告聊天请求体是否携带多模态 image_url part（OpenAI 兼容形态

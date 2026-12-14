@@ -2,6 +2,30 @@
 
 ## 未发布
 
+### 同步上游：会话头稳定会话键（`ec3ca640`）
+
+内容派生键（system + 首条 user）在客户端**压缩上下文**后必然漂移：system 被换成摘要、
+首条 user 被改写，于是压缩前后被分配到不同账号 —— 而上游 prompt cache 按账号隔离
+（`cache_key` 掺 uid），整段前缀直接 miss。
+
+现在认客户端声明的会话头 `X-BuddyHub-Session-ID`（对齐上游 BuddyHub）：
+
+- 头非空即视为「客户端明确说这就是同一会话」，优先于 body 里的 `conversation_id` 与内容派生键；
+- 头值做 **sha256 前 16 字节 → `h-<32hex>`** 再入键：客户端字符串长度/字符集不受控，
+  原值直接进内存 map 与 Redis 键既无界也可能带分隔符；
+- 空 body 也认头（纯工具续写、无 messages 的请求仍要保持会话）。
+
+**本仓差异**：保留 `caller` 作用域（`ExtractKeyWithHeaderScoped(body, sid, caller)`）——
+同一头值在不同调用方之间不共用粘性键，否则多客户端复用同一个 SDK 默认值时互相抢号。
+请求不带 caller 标识时作用域为空，键就是纯头派生键（与上游一致）。
+
+顺带把额度窗口的结构化字段接到**通用错误出口**：`writeOpenAIErrorHint` 改成变参
+`extra ...map[string]any`（最多一个），`firstErrorExtra` / `mergeErrorExtra` 负责并入且
+「同名键以既有字段为准」；SSE 已提交时走 `writeErrorFrameExtra`。三十多个既有调用点不受影响。
+
+测试：session 3 条（头压过 body 且跨 body 同键、定长+不原值入键、caller 作用域、空头回落与
+空 body 认头）+ handler 1 条（压缩前后落同一账号、绑定键就是头派生键）。
+
 ### 同步上游：Codex 首句整句中性化 + 面板按模型解冷却（`2251b79f`）
 
 **Codex 指令首句**：以前是「换一个词」——把 `in the Codex CLI,` 改成
