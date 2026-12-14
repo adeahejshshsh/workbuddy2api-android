@@ -179,7 +179,7 @@ var sanitizeIdentityVerbs = []string{
 	"powered by", "built on", "built by", "created by", "developed by", "made by", "trained by",
 }
 
-// sanitizeRewrites 改写层：全模板句逐字替换（每句只改一个词，语义不变）。// sanitizeRewrites 改写层：全模板句逐字替换（每句只改一个词，语义不变）。
+// sanitizeRewrites 改写层：全模板句逐字替换（每句只改一个词，语义不变）。
 //
 // 身份句的匹配串**不带结尾标点**（只到 "…for Claude" 为止）：
 // CLI 版这句以句号收尾（"…for Claude."），桌面版（claude-desktop-3p / Agent SDK）
@@ -197,15 +197,29 @@ var sanitizeIdentityVerbs = []string{
 const (
 	claudeIdentity   = "You are Claude Code, Anthropic's official CLI for Claude"
 	branchSentence   = "Main branch (you will usually use this for PRs)"
-	codexInstruction = "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."
 	feedbackSentence = "To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues"
 )
+
+// sanitizeCodexIntroRe Codex CLI 基础指令首句（上游 #675 → #689）。
+//
+// 两种拼写都是指纹：原文 `…in the Codex CLI, a terminal-based…`，以及本仓旧版
+// 为绕过第一版规则而发的 `…in the Codex CLI tool, a terminal-based…` —— 上游后来
+// 把 `CLI tool` 变体一并纳入逐字匹配，「换一个词」的改法随之失效。这里整句换成
+// 中性句：句子里不含任何品牌/渠道标识，语义（「你是一个编码代理」）保留，后续句子
+// 与行为指令原样不动。
+//
+// 用正则而非字面量表项：两种拼写只差 ` tool`，一条正则同时覆盖；句尾按第一个句点
+// 收，不会把后面的 "Codex CLI is an open source project…" 一起吃进来。替换结果不再
+// 匹配本正则，幂等。
+var sanitizeCodexIntroRe = regexp.MustCompile(
+	`(?i)You are a coding agent running in the Codex CLI(?: tool)?[^.\n]*\.`)
+
+const sanitizeCodexIntroReplacement = "You are a helpful AI assistant."
 
 // sanitizeRewrites 改写层：{上游拦截的原文, 换一个词的等价说法}。
 var sanitizeRewrites = [][2]string{
 	{claudeIdentity, strings.Replace(claudeIdentity, " CLI for", " CLI tool for", 1)},
 	{branchSentence, strings.Replace(branchSentence, "Main", "Default", 1)},
-	{codexInstruction, strings.Replace(codexInstruction, "Codex CLI,", "Codex CLI tool,", 1)},
 	{feedbackSentence, strings.Replace(feedbackSentence, "give", "provide", 1)},
 	// TraeCode 自述首句（2026-11-24 workbuddy2api-hub 本机 CN 号池实测）：
 	//   You are an interactive agent in TraeCode that helps the USER ...
@@ -271,6 +285,9 @@ func sanitizeTextWith(text string, brand bool) string {
 		}
 		text = strings.ReplaceAll(text, rw[0], rw[1])
 	}
+	// Codex 首句整句中性化。放在字面量循环之后：即便客户端已经发的是旧版
+	// `CLI tool` 拼写，也一并收掉（正则里 `(?: tool)?` 两种都覆盖）。
+	text = sanitizeCodexIntroRe.ReplaceAllString(text, sanitizeCodexIntroReplacement)
 	// 数字错误码单独走边界正则（见 sanitizeCodeRe 注释）
 	text = sanitizeCodeRe.ReplaceAllString(text, "${1}11\u2011-128${2}")
 	if sanitizeHdrRe.MatchString(text) {

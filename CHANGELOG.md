@@ -2,6 +2,41 @@
 
 ## 未发布
 
+### 同步上游：Codex 首句整句中性化 + 面板按模型解冷却（`2251b79f`）
+
+**Codex 指令首句**：以前是「换一个词」——把 `in the Codex CLI,` 改成
+`in the Codex CLI tool,`。上游后来把 **`CLI tool` 变体也纳入逐字匹配**，于是那条改写法
+把自己的指纹又发了一遍。现在整句换成中性句：
+
+```
+You are a coding agent running in the Codex CLI( tool)?, a terminal-based coding assistant.
+  → You are a helpful AI assistant.
+```
+
+用一条正则覆盖两种拼写（`(?: tool)?`），句尾按第一个句点收，不会把后面的
+`Codex CLI is an open source project…` 一起吃进来；替换结果不再匹配本正则，幂等。
+语义（「你是一个编码代理」）由后续句子与行为指令保留。
+
+顺带修掉 `sanitize.go` 里一行重复的注释（历史遗留的拼接产物）。
+
+**面板「按模型解冷却」**：`POST /panel/api/accounts/{uid}/clear_cooldown`，body 可带
+`{"model":"..."}`：
+
+| 入参 | 行为 |
+|---|---|
+| 带 model | 只删该模型条目（6004 重置墙钟 / 14003 短窗 / 11102·11158 负缓存共用一张表，一次 delete 覆盖三类），同号其他模型与账号级 until 不动 |
+| 不带 model | 账号级 until/coolKind/softStreak 一并清，**并连 11102/11158 负缓存一起清** |
+
+后者是本仓的刻意差异：`clearCoolingLocked` 只清 6004 族（负缓存是「官方确定、重试无意义」
+的事实，不该被成功请求抹掉）；而运维点「清整个冷却域」时那两条同样是他要解的，所以先调它
+再置 `modelCooldowns = nil`。
+
+两种情况都**不动** disabled / paused / 熔断 —— 要「无条件恢复」走 revive。面板展示的
+`cn:m-a` 这类路由形态会先 `SplitRealmPrefix` 再查表，否则会出现「点了解冻但没生效」。
+
+测试：Codex 两种拼写都断言「输出恰好是中性句」+ 幂等 + 正文不动；pool 4 条
+（单模型/整域/保留禁用/未知 uid）；面板 1 条（路由前缀剥除、只解目标模型、禁用保留）。
+
 ### 同步上游：面板新增「客户端接入」页（`f6ec848d`）
 
 新建 `internal/agentcfg` 包 + 面板 `#agents` 页：把本网关渲染成常见 AI 客户端**可直接粘贴**
