@@ -2,6 +2,31 @@
 
 ## 未发布
 
+### 同步上游：面板新增「客户端接入」页（`f6ec848d`）
+
+新建 `internal/agentcfg` 包 + 面板 `#agents` 页：把本网关渲染成常见 AI 客户端**可直接粘贴**
+的配置片段（Claude Code / Codex / 各类 OpenAI 兼容客户端等 7 种）。
+
+**只生成「路径 + 内容 + 合并提示」，不写盘**，原因写在包注释里：面板常部署在远端或容器，
+服务端碰不到用户浏览器那台机器的 `~/.claude/settings.json`；而且「让 HTTP 参数决定写哪个
+文件」等于把面板变成任意文件写入入口。上游 `wb_agents.py` 的 probe/apply/backup/restore
+依赖真正本机写入，本仓不移植那一半。
+
+本仓的三处差异：
+
+| 点 | 上游 | 本仓 |
+|---|---|---|
+| API key 取值 | `p.apiKey()` 单值 | `key, _ := p.apiKey()`（本仓快照优先 + dedicated 标记的既有口径） |
+| 鉴权门禁 | 普通面板鉴权 | **admin_api_key 专属门禁**：片段里带真实 api_key，等于凭据导出，沿用本仓「导出凭据必须独立 admin key」策略；只配下游 key 会 403 `admin_key_required` |
+| SPA 冒烟 | `#agents` 在哈希列表里 | 同（已补） |
+
+页面：客户端下拉 + 网关地址（留空按请求推导，`X-Forwarded-Proto/Host` 只影响展示地址、
+不参与鉴权）+ 默认模型 + 生成；结果区按文件分块、`.ac-pre` 等宽预格式（折行会让 JSON
+看着像坏了）、每块一个「复制」。响应带 `Cache-Control: no-store`（片段里可能有密钥）。
+
+测试：`agentcfg` 包用例 + 面板后端 5 条（列表/生成/推导地址/坏 client 400/无凭据 401）+
+前端接线 2 条（导航与视图 id、函数体归属）。全量 30/30、`check_*.py` 14/14。
+
 ### 同步上游：账号级保留积分覆盖 + 两个只读 MCP 预检工具（`7bed811f`）
 
 **`pool.reserve_credits_by_uid`**（对应上游 #68）：阈值优先级补齐为
