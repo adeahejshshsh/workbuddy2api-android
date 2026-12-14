@@ -51,7 +51,9 @@ const mcpInstructions = `WorkBuddy 媒体网关（生图 / 改图 / 生视频）
 - 去水印（可选功能，默认关闭）：strip_watermark 把成品图底部的纯白留白整条裁掉，
   右下角「AI生成 / WORKBUDD>.」水印随之消失。本地处理、不扣积分；留白不足会回 isError
   并给出实测像素数，此时先用 edit_image 把下方约 1/3 涂白再调一次。
-- 每次生成都真实扣上游积分（生图约 5.7/张、视频 4 秒约 57），别拿它当免费接口刷。`
+- 每次生成都真实扣上游积分（生图约 5.7/张、视频 4 秒约 57），别拿它当免费接口刷。
+- 开跑前预检（只读、零上游请求、不扣积分）：get_credit_balance 看积分余额，
+  get_model_remaining 看各 (域, 模型) 的 24h 额度余量；长任务先确认跑得完。`
 
 // threeDInstructions 3D 已开启时追加的说明（默认关闭，避免模型去调不存在的工具）。
 const threeDInstructions = `
@@ -222,6 +224,10 @@ func (h *Handler) mcpCallTool(ctx context.Context, params json.RawMessage) (any,
 		return h.mcpThreeDTask(ctx, args)
 	case "strip_watermark":
 		return h.mcpStripWatermark(ctx, args)
+	case "get_credit_balance":
+		return h.mcpCreditBalance(args)
+	case "get_model_remaining":
+		return h.mcpModelRemaining(args)
 	}
 	return nil, &mcpRPCError{Code: -32602, Message: "Invalid params: 未知工具 " + p.Name}
 }
@@ -271,6 +277,162 @@ func (w *mcpCaptureWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return w.buf.Write(p)
+}
+
+// mcpRealmArg 解析只读预检工具的 realm 参数：省略 / "all" = 全部（回 ""），
+// cn / global = 只查该出口。非字符串或非法值属于参数写错（-32602），不是业务失败。
+func mcpRealmArg(args map[string]any) (string, *mcpRPCError) {
+	raw, ok := args["realm"]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", &mcpRPCError{Code: -32602, Message: "Invalid params: realm 必须是字符串"}
+	}
+	switch v := strings.ToLower(strings.TrimSpace(s)); v {
+	case "", "all":
+		return "", nil
+	case "cn", "global":
+		return v, nil
+	default:
+		return "", &mcpRPCError{Code: -32602, Message: "Invalid params: realm 只接受 cn / global / all，got " + s}
+	}
+}
+
+// mcpRealmLabel 回执里的 realm 字段："" 写成 all，省得调用方猜「空串是什么意思」。
+func mcpRealmLabel(realm string) string {
+	if realm == "" {
+		return "all"
+	}
+	return realm
+}
+
+// mcpReadOnlyPayload 把只读预检结果包成 MCP 回执：text 给模型读，
+// structuredContent 给程序读（与生图类工具的信封一致）。
+func mcpReadOnlyPayload(payload map[string]any) map[string]any {
+	return map[string]any{
+		"content":           []map[string]any{{"type": "text", "text": prettyJSON(payload)}},
+		"structuredContent": payload,
+		"isError":           false,
+	}
+}
+
+// mcpReadOnlyError 工具业务上不可用：isError=true + 明说原因（不给空表，
+// 空表会被模型读成「额度全用光」）。
+func mcpReadOnlyError(msg string) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{{"type": "text", "text": msg}},
+		"isError": true,
+	}
+}
+
+// mcpCreditBalance 只读预检：池内积分余额。零上游请求、不扣积分、不产生台账行
+// —— 它只读池内内存快照，口径与 /status.credits 完全一致（同一个 creditsSummary）。
+func (h *Handler) mcpCreditBalance(args map[string]any) (any, *mcpRPCError) {
+	realm, rpcErr := mcpRealmArg(args)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	available, snapshot, quota, byRealm := h.creditsSummary(realm)
+	accounts := make([]map[string]any, 0, 8)
+	for _, st := range h.cfg.Pool.List() {
+		r := st.Realm
+		if r == "" {
+			r = "cn"
+		}
+		if realm != "" && r != realm {
+			continue
+		}
+		accounts = append(accounts, map[string]any{
+			"uid":               st.UID,
+			"nickname":          st.Nickname,
+			"realm":             r,
+			"credits":           st.Credits,
+			"credits_total":     st.CreditsTotal,
+			"disabled":          st.Disabled,
+			"paused":            st.Paused,
+			"cooling":           st.Cooling,
+			"reserve_blocked":   st.ReserveBlocked,
+			"reserve_threshold": st.ReserveThreshold,
+		})
+	}
+	return mcpReadOnlyPayload(map[string]any{
+		"realm":     mcpRealmLabel(realm),
+		"available": available,
+		"snapshot":  snapshot,
+		"quota":     quota,
+		"by_realm":  byRealm,
+		"accounts":  accounts,
+	}), nil
+}
+
+// mcpModelRemaining 只读预检：各 (域, 模型) 的窗口额度余量。读数来自模型限流映射的
+// 最近一次快照（请求路径判定读的同一份），零上游请求、不扣积分。未注入时明确报错，
+// 不给空表。
+func (h *Handler) mcpModelRemaining(args map[string]any) (any, *mcpRPCError) {
+	realm, rpcErr := mcpRealmArg(args)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	filter := ""
+	if raw, ok := args["model"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return nil, &mcpRPCError{Code: -32602, Message: "Invalid params: model 必须是字符串"}
+		}
+		filter = strings.TrimSpace(s)
+	}
+	if h.cfg.ModelLimits == nil {
+		return mcpReadOnlyError("模型额度快照未启用（本实例没有注入模型限流映射），本工具查不到余量，" +
+			"但这不代表模型不可用；请直接调用生成工具，或让管理员在面板启用模型限流映射后再查。"), nil
+	}
+	view := h.cfg.ModelLimits.View()
+	needle := strings.ToLower(filter)
+	models := make([]map[string]any, 0, len(view.Rows))
+	for _, row := range view.Rows {
+		if realm != "" && row.Realm != realm {
+			continue
+		}
+		if needle != "" &&
+			!strings.Contains(strings.ToLower(row.Model), needle) &&
+			!strings.Contains(strings.ToLower(row.FullName), needle) {
+			continue
+		}
+		accounts := make([]map[string]any, 0, len(row.Accounts))
+		for _, ar := range row.Accounts {
+			accounts = append(accounts, map[string]any{
+				"uid":              ar.UID,
+				"routable":         ar.Routable,
+				"remaining_tokens": ar.RemainingTokens,
+				"credits_left":     ar.CreditsLeft,
+				"limited":          ar.Limited,
+				"limit_kind":       ar.LimitKind,
+				"limit_source":     ar.LimitSource,
+				"quota_reset_at":   ar.QuotaResetAt,
+			})
+		}
+		models = append(models, map[string]any{
+			"realm":             row.Realm,
+			"model":             row.Model,
+			"full_name":         row.FullName,
+			"window_sec":        row.WindowSec,
+			"limit_state":       row.LimitState,
+			"quota_tokens":      row.Pool.QuotaTokens,
+			"used_tokens":       row.Pool.UsedTokens,
+			"remaining_tokens":  row.Pool.RemainingTokens,
+			"quota_credits":     row.Pool.QuotaCredits,
+			"used_credits":      row.Pool.UsedCredits,
+			"remaining_credits": row.Pool.RemainingCredits,
+			"accounts":          accounts,
+		})
+	}
+	return mcpReadOnlyPayload(map[string]any{
+		"realm":     mcpRealmLabel(realm),
+		"generated": view.Generated,
+		"model":     filter,
+		"models":    models,
+	}), nil
 }
 
 // mcpProxyCall 把工具参数当请求体打到既有的网关入口上，回执原样转成 MCP 内容。
@@ -611,6 +773,47 @@ func (h *Handler) mcpTools() []map[string]any {
 			},
 		},
 	}
+	// 只读预检工具（上游 #352）：零上游请求、不扣积分，长任务开跑前先确认跑得完。
+	tools = append(tools,
+		map[string]any{
+			"name":  "get_credit_balance",
+			"title": "查积分余额（只读）",
+			"description": "返回池内积分余额汇总（可用 / 快照 / 总额度 / 按域）与逐账号明细" +
+				"（含该号当前生效的保留积分阈值）。只读内存快照：零上游请求、不扣积分、" +
+				"不产生台账行；口径与 /status 的 credits 完全一致。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"realm": map[string]any{
+						"type":        "string",
+						"enum":        []string{"cn", "global", "all"},
+						"description": "只查某个出口；省略或 all = 全部",
+					},
+				},
+			},
+		},
+		map[string]any{
+			"name":  "get_model_remaining",
+			"title": "查模型额度余量（只读）",
+			"description": "返回各 (域, 模型) 的窗口额度余量：池级 token/积分配额与已用、逐账号剩余、" +
+				"限流状态与来源。读数来自模型限流映射的最近一次快照，零上游请求、不扣积分。" +
+				"实例没启用模型限流映射时回 isError 并说明原因（不给空表——空表会被读成额度全用光）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"realm": map[string]any{
+						"type":        "string",
+						"enum":        []string{"cn", "global", "all"},
+						"description": "只查某个出口；省略或 all = 全部",
+					},
+					"model": map[string]any{
+						"type":        "string",
+						"description": "按模型名子串过滤（大小写不敏感）；省略 = 全部",
+					},
+				},
+			},
+		},
+	)
 	// 3D 是开关功能（features.three_d_enabled，默认关闭）：关着时**不列出**这两个工具，
 	// 免得模型以为能用、白试一次（点了会回 403 three_d_disabled）。
 	if h.loadLive().ThreeDEnabled {

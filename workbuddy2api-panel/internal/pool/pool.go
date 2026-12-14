@@ -119,6 +119,10 @@ type Pool struct {
 	// reserveByRealm 按域覆盖 reserveCredits（issue #147；键 "cn"/"global"）。
 	// nil/空表 = 全部回落全局阈值。
 	reserveByRealm map[string]int64
+	// reserveByUID 账号级覆盖（uid → 阈值，0 = 该号允许用到 0；对应上游 #68）。
+	// 优先级 uid > reserveByRealm > reserveCredits；nil/空表 = 全部回落。
+	// 不落 state.json —— config 是事实源，重启由 main 重新注入。
+	reserveByUID map[string]int64
 	// modelQuotaSkipPercent 上游 usage.quota 的「已用百分比」阈值（#305，0 = 关闭）。
 	// 达到阈值就把该 (账号, 模型) 停车到窗口重置时刻——比等 6004 撞墙早一步。
 	modelQuotaSkipPercent int
@@ -413,14 +417,37 @@ func (p *Pool) SetReserveCreditsSoft(v int64) {
 
 // reserveSoftThresholdFor 报告「还接不接新会话」的阈值（调用方须持锁）。
 //
-// 本仓没有上游 #68 的 reserve_credits_by_uid 账号级覆盖，所以只剩一条规则：
-// 软线**配得比硬线高**才生效；配得更低时两者都不该放宽，仍按硬线判。
+// 两条规则：
+//   - 账号级覆盖（reserve_credits_by_uid）拥有最终发言权：那里的语义就是「这个号要烧到底」
+//     （0 = 清仓号），软线不把它挡回来；
+//   - 其余情况：软线**配得比硬线高**才生效；配得更低时两者都不该放宽，仍按硬线判。
 func (p *Pool) reserveSoftThresholdFor(e *entry) int64 {
+	if _, ok := p.reserveByUID[e.a.UID]; ok {
+		return p.reserveThresholdFor(e)
+	}
 	hard := p.reserveThreshold(e.a.Realm())
 	if p.reserveCreditsSoft > hard {
 		return p.reserveCreditsSoft
 	}
 	return hard
+}
+
+// SetReserveCreditsByUID 注入账号级保留积分覆盖（uid → 阈值）。
+// 0 是合法值（该号允许烧到 0，用于「指定号清仓、其他号留底」）；
+// 负值由 config 归一化剔除，等价于未配置。
+func (p *Pool) SetReserveCreditsByUID(m map[string]int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reserveByUID = m
+}
+
+// reserveThresholdFor 该账号实际生效的保留积分阈值：账号级覆盖 > 按域 > 全局。
+// 调用方须持锁。
+func (p *Pool) reserveThresholdFor(e *entry) int64 {
+	if v, ok := p.reserveByUID[e.a.UID]; ok {
+		return v
+	}
+	return p.reserveThreshold(e.a.Realm())
 }
 
 // SetModelQuotaSkipPercent 注入「模型 24h 窗口额度已用百分比」阈值（main 从 config 注入）。

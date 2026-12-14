@@ -101,6 +101,9 @@ type Status struct {
 	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：账号仍在池中、
 	// 照常签到/旅行，充值后自动恢复。
 	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
+	// ReserveThreshold 该号当前生效的保留积分阈值（uid 覆盖 > 域 > 全局；0 = 不拦）。
+	// 与 Priority/Share 同款自证字段：uid 打错时这里不会等于配置值。
+	ReserveThreshold int64 `json:"reserve_threshold,omitempty"`
 	// Priority / Share 账号级路由偏好（issue #62，config 的 account_priority /
 	// account_share），0 = 未配置。透出来是为了让配置能自证生效：uid 打错时这里恒 0。
 	Priority int     `json:"priority,omitempty"`

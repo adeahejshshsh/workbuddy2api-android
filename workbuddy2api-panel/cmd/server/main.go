@@ -209,6 +209,7 @@ func main() {
 	p.SetReserveCredits(reserveCreditsOf(cfg))
 	p.SetReserveCreditsSoft(cfg.Pool.ReserveCreditsSoft) // 保留积分软线：只停新会话（0 = 关闭）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
+	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetAccountRouting(cfg.Pool.AccountPriority, cfg.Pool.AccountShare)
 	p.SetStrategy(cfg.Pool.SelectionStrategy) // 选号策略（weighted/round_robin/sequential）
 	p.SetBalanceWindow(balanceWindowOf(cfg))  // 窗口用量调度（默认 1h，"0" 关停）
@@ -1132,6 +1133,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetReserveCredits(reserveCreditsOf(newCfg))           // 保留积分热生效
 	p.SetReserveCreditsSoft(newCfg.Pool.ReserveCreditsSoft) // 软线热生效（0 = 关闭）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm)
+	p.SetReserveCreditsByUID(newCfg.Pool.ReserveCreditsByUID) // 账号级覆盖热生效（#68）
 	p.SetAccountRouting(newCfg.Pool.AccountPriority, newCfg.Pool.AccountShare)
 	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效
 	p.SetBalanceWindow(balanceWindowOf(newCfg))  // 窗口用量调度热生效
