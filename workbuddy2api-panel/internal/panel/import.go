@@ -141,14 +141,76 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accounts, perr := parseImportPayload(raw)
-	if perr != nil {
-		writeErr(w, http.StatusBadRequest, perr.Error())
-		return
+	// ZIP 与单文件两种形态（上游 #362）：打包上传是常态（一堆 json），单个 json 也照旧。
+	// 判据看魔数不看扩展名 —— 「把 zip 改名成 .json」是真实发生过的操作。
+	var accounts []cockpitAccount
+	if isZipBytes(raw) {
+		entries, zerr := readTransferArchive(raw)
+		if zerr != nil {
+			writeErr(w, http.StatusBadRequest, zerr.Error())
+			return
+		}
+		for _, e := range entries {
+			accs, perr := parseImportPayload(e.data)
+			if perr != nil {
+				writeErr(w, http.StatusBadRequest, e.name+": "+perr.Error())
+				return
+			}
+			accounts = append(accounts, accs...)
+		}
+	} else {
+		accs, perr := parseImportPayload(raw)
+		if perr != nil {
+			writeErr(w, http.StatusBadRequest, perr.Error())
+			return
+		}
+		accounts = accs
 	}
 	if len(accounts) == 0 {
 		writeErr(w, http.StatusBadRequest, "empty accounts array")
 		return
+	}
+
+	// 逐个勾选 / 按号子集（上游 #362）：都是**导入前**过滤，越界的索引直接 400 ——
+	// 静默忽略会让用户以为「勾了 3 个只进来 2 个」。
+	if selRaw := importFormValue(r, "selected_indexes"); selRaw != "" {
+		sel, serr := parseSelectedIndexes(selRaw, len(accounts))
+		if serr != nil {
+			writeErr(w, http.StatusBadRequest, serr.Error())
+			return
+		}
+		picked := make([]cockpitAccount, 0, len(accounts))
+		for i := range accounts {
+			if sel[i] {
+				picked = append(picked, accounts[i])
+			}
+		}
+		accounts = picked
+		if len(accounts) == 0 {
+			writeErr(w, http.StatusBadRequest, "selected_indexes 选中的账号为空")
+			return
+		}
+	}
+	if uids := parseUIDList(importFormValues(r, "uids")); len(uids) > 0 {
+		want := make(map[string]bool, len(uids))
+		for _, u := range uids {
+			want[u] = true
+		}
+		picked := make([]cockpitAccount, 0, len(accounts))
+		for i := range accounts {
+			id := strings.TrimSpace(accounts[i].UID)
+			if id == "" {
+				id = strings.TrimSpace(accounts[i].ID)
+			}
+			if want[id] {
+				picked = append(picked, accounts[i])
+			}
+		}
+		if len(picked) == 0 {
+			writeErr(w, http.StatusBadRequest, "uids 过滤后没有匹配的账号")
+			return
+		}
+		accounts = picked
 	}
 
 	// 凭证目录必须在第一次落盘前就位。login.go / apikey.go 各自在写盘前建了目录，
