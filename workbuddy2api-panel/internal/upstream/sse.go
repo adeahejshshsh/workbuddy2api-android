@@ -212,6 +212,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// idIndex id → 已分配的 index：跨帧持续（延续碎片的 id 常出现在后续帧），
 		// 供缺 index 时按 id 归位既有调用（见 mergeToolCallsChunk 注释）。
 		idIndex = map[string]int{}
+		// frameErr 本流遇到的业务错误帧（标准 error 帧或顶层 code/msg 帧）。
+		// 只在聚合体**没有任何可交付产出**时生效：有正文/推理/工具调用的流里，
+		// 迟到错误帧不能把已经生成的内容判死（客户端已经为这段内容付过钱）。
+		frameErr error
 	)
 	// appendContent 是「已取到正文」（gotAnyContent latch）的唯一写入点：delta 与
 	// message 两路 content 都必须经此并入，规约只有一份（issue #142）——
@@ -343,7 +347,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// chunk 里带 "error":null，只判键存在会把它当错误帧 → FrameKind
 		// 判 ErrNone → handler default 只换号 → 每个号失败一次 → 503。
 		if e, hasErr := chunk["error"]; hasErr && e != nil {
-			return &ErrorFrame{Payload: payload}
+			if frameErr == nil {
+				frameErr = &ErrorFrame{Payload: payload}
+			}
 		}
 		// 同类的第二种形态：HTTP 200 内嵌 {code,msg}（无 choices 无 error），
 		// 上游在账号被判风控（11140）或渠道排队满（6021）时这么报。
@@ -354,7 +360,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// 同一口径的补齐，否则「同一件事两套纪律」。
 		if code, msg, ok := StreamErrorFrame(chunk); ok {
 			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌，非流式）code=%d msg=%q", code, msg)
-			return &ErrorFrame{Payload: streamErrorPayload(code, msg, payload)}
+			if frameErr == nil {
+				frameErr = &ErrorFrame{Payload: streamErrorPayload(code, msg, payload)}
+			}
 		}
 		// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 		validEvents++
@@ -495,6 +503,15 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		} else if !handled {
 			log.Printf("WARN: [upstream] 非流式：多行 data 拼合后仍不是合法 JSON（%d 行 / %d 字节），已丢弃", n, len(joined))
 		}
+	}
+	// 流内业务错误帧 + 本次聚合零产出：这不是「成功但内容为空」，而是上游用
+	// HTTP 200 投递的失败（额度耗尽/限流/审核/队列满等）。交回带原文的类型错误，
+	// 由 handler 按首帧否决同口径处置账号并换号——非流式这次响应头都还没写。
+	//
+	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
+	// 交给客户端（迟到错误帧最多留日志），绝不因为一个错误帧丢掉已生成的内容。
+	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && len(toolOrder) == 0 {
+		return nil, frameErr
 	}
 	if validEvents == 0 {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：

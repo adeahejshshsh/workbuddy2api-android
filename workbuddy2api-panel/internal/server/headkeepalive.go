@@ -59,21 +59,36 @@ func (c *sseCommitWriter) Write(p []byte) (int, error) {
 		return c.ResponseWriter.Write(p)
 	}
 	c.pending = append(c.pending, p...)
-	if ev, ok := firstSSEEvent(c.pending); ok {
-		if payload, isErr := sseErrorPayload(ev); isErr {
-			c.vetoed = true
-			c.decided = true
-			c.vetoPayload = payload
-			c.pending = nil
-			return len(p), nil
+	// 否决窗口开到「首个**可见产出**」，不是第一个 SSE 事件（上游 #366）：
+	// role-only / usage-only / finish-only 事件本身合法，但先写出去就提交了响应头，
+	// 紧随其后的额度错误帧只能以 200 透传。上游「先发 role 帧、再发额度错误帧」
+	// 是实测形态，所以这些事件继续扣在缓冲里，直到出现正文/推理/工具调用。
+	if evs, ok := headSSEEvents(c.pending); ok {
+		visible := false
+		for _, ev := range evs {
+			if payload, isErr := sseErrorPayload(ev); isErr {
+				if !visible {
+					c.vetoed = true
+					c.decided = true
+					c.vetoPayload = payload
+					c.pending = nil
+					return len(p), nil
+				}
+				continue // 已有可见产出：错误帧照常透传，不再否决
+			}
+			if sseEventHasClientOutput(ev) {
+				visible = true
+			}
 		}
-		// 首个事件正常：整批（含后续已缓冲字节）一次性写出并转入直写。
-		c.decided = true
-		out := c.pending
-		c.pending = nil
-		c.committed = true
-		_, err := c.ResponseWriter.Write(out)
-		return len(p), err
+		if visible {
+			// 出现可见产出：整批（含攒下的 role 帧与后续字节）一次性写出并转入直写。
+			c.decided = true
+			out := c.pending
+			c.pending = nil
+			c.committed = true
+			_, err := c.ResponseWriter.Write(out)
+			return len(p), err
+		}
 	}
 	if len(c.pending) > headVetoMaxBytes {
 		c.decided = true
@@ -134,9 +149,21 @@ func (c *sseCommitWriter) DisarmVeto() {
 // （否则重发段的首帧错误又只能 200 + SSE error）。若调用方随后直接写 JSON 错误，
 // Write 的 isSSEWrite 分支会立即转直写，不会被扣住。
 func (c *sseCommitWriter) Settle() {
-	if c.vetoFirstFrame && !c.decided {
-		c.pending = nil
+	if !c.vetoFirstFrame || c.decided {
+		return
 	}
+	// 否决窗口开到「首个可见产出」后，整条流可能只有 role/usage/finish 帧 ——
+	// 它们本身合法（协议完整、零正文），收尾时必须按原顺序补发，不能因为窗口
+	// 没关就吞掉（客户端会拿到一条没有 role、没有 finish_reason 的残流）。
+	if _, ok := headSSEEvents(c.pending); ok {
+		out := c.pending
+		c.pending = nil
+		c.decided = true
+		c.committed = true
+		_, _ = c.ResponseWriter.Write(out)
+		return
+	}
+	c.pending = nil
 }
 
 // isSSEWrite 判断一次写是否以 SSE 行前缀开头（data:/event:/id:/retry:/注释）。
@@ -160,6 +187,64 @@ func firstSSEEvent(b []byte) ([]byte, bool) {
 		return b[:i+4], true
 	}
 	return nil, false
+}
+
+// headSSEEvents 切出缓冲里**全部**完整 SSE 事件（以空行结束），返回切片视图。
+// 只用于首帧否决窗口内的扫描：窗口要能越过 role/usage/finish 帧看到后面的事件。
+func headSSEEvents(b []byte) ([][]byte, bool) {
+	var out [][]byte
+	for {
+		ev, ok := firstSSEEvent(b)
+		if !ok {
+			break
+		}
+		out = append(out, ev)
+		b = b[len(ev):]
+	}
+	return out, len(out) > 0
+}
+
+// sseEventHasClientOutput 报告一个 SSE 事件是否给客户端交付了可见产出
+// （正文 / 推理 / 工具调用）。role-only、usage-only、finish-only 事件返回 false：
+// 它们本身没有内容，先写出去只会让紧随其后的额度错误帧失去否决窗口。
+func sseEventHasClientOutput(event []byte) bool {
+	var parts []string
+	for _, raw := range strings.Split(string(event), "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if payload, ok := cutDataPayload(line); ok {
+			parts = append(parts, payload)
+		}
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(strings.Join(parts, "\n")), &obj) != nil {
+		return false
+	}
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		for _, key := range []string{"delta", "message"} {
+			m, _ := c[key].(map[string]any)
+			if m == nil {
+				continue
+			}
+			if v, _ := m["content"].(string); v != "" {
+				return true
+			}
+			if v, _ := m["reasoning_content"].(string); v != "" {
+				return true
+			}
+			if tcs, _ := m["tool_calls"].([]any); len(tcs) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sseErrorPayload 判断一个 SSE 事件的 data 载荷是否为上游 error 帧。
