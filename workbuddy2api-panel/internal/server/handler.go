@@ -881,6 +881,18 @@ func (h *Handler) poolCreditsSummary() map[string]any {
 	}
 }
 
+// conversationKeyOf 把会话键转成归档可用的对话键。
+//
+// 本仓的会话键带 caller 作用域（"<caller>\x00<key>"，见 session.ExtractKeyWithHeaderScoped）：
+// 直接把 NUL 写进归档既是控制字符、又让面板显示成断行。这里换成 "/" —— 同一 caller 内
+// 仍然稳定归集，跨 caller 不合并（与粘性键的隔离口径一致，是本仓差异）。
+func conversationKeyOf(key string) string {
+	if i := strings.IndexByte(key, 0); i >= 0 {
+		return key[:i] + "/" + key[i+1:]
+	}
+	return key
+}
+
 // dynamicModelsCache 动态模型缓存。
 var dynamicModelsCache struct {
 	sync.RWMutex
@@ -2219,7 +2231,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the upstream prompt_cache_key degrades into one constant per account and
 	// every client on that account ends up sharing a single, constantly evicted
 	// prefix-cache slot.
-	convID := session.ResolveConversationID(body)
+	// rawConvID 保留客户端**原值**（空 = 客户端没声明）：对话归集要靠它区分
+	// 「客户端亲口说的一个对话」与「网关按内容推测的」，下面的回落值不能拿来判来源。
+	rawConvID := session.ResolveConversationID(body)
+	convID := rawConvID
 	if convID == "" {
 		convID = sessKey
 	}
@@ -2240,6 +2255,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.ConversationRequestID = session.TurnRequestID("")
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
+
+	// 对话级积分归集（面板「一次对话花了多少」）：按「客户端声明 > 网关推测」选一个键。
+	// 三个变量此时都在作用域内（sessKey / cacheKeyID 在轮转循环外算过，重试/换号/降级
+	// 共享同一个键）。来源必须分开标：派生键是网关推测，同一句开场白开两个对话会被
+	// 并成一笔，面板要能看出这一点。
+	switch {
+	case rawConvID != "":
+		st.convKey, st.convSource = rawConvID, reqlog.ConversationSourceID
+	case sessKey != "":
+		st.convKey = conversationKeyOf(sessKey)
+		st.convSource = reqlog.ConversationSourceKey
+		if session.IsDerivedKey(st.convKey) {
+			st.convSource = reqlog.ConversationSourceDerived
+		}
+	case cacheKeyID != "":
+		// 走到这里说明会话键为空：cacheKeyID 来自 DeriveCacheKey。
+		st.convKey, st.convSource = conversationKeyOf(cacheKeyID), reqlog.ConversationSourceDerived
+	}
 
 	// 11128 取证：记下**真正出站**的那份 body（prepareBody 之后）。
 	//
