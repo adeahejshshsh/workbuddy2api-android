@@ -495,6 +495,53 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	p.dirty.Store(true)
 }
 
+// ClearCooldown 运维手动解冷却（面板「按模型解冻」入口，上游 #687）。
+//
+// model 非空：只删该模型的冷却条目。6004 重置墙钟、14003 短窗、11102 负缓存共用
+// modelCooldowns 这一张表，所以一次 delete 覆盖三类；同号其他模型与账号级 until
+// 一律不动（解一个模型的冷却不该把整号放回池子）。
+//
+// model 为空：账号级 until/coolKind/reason/softStreak 一并清，且**连 11102/11158
+// 负缓存也清**——本仓 clearCoolingLocked 刻意只清 6004 族（负缓存是「官方确定、
+// 重试无意义」的事实），而运维点「清整个冷却域」时那两条同样是他要解的。
+//
+// 两种情况都**不**动 disabled / paused / 熔断 / 连败降权——要「无条件恢复」走
+// Revive（state.go）。这是与 Revive 的刻意分工。
+//
+// 返回 false 仅表示 uid 不存在；条目本来就不存在时返回 true（幂等，面板可重试）。
+func (p *Pool) ClearCooldown(uid, model string) bool {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	changed := false
+	if model == "" {
+		if !e.until.IsZero() || e.coolKind != 0 || e.softStreak != 0 || len(e.modelCooldowns) > 0 {
+			e.clearCoolingLocked()
+			// clearCoolingLocked 只清 6004 族（见 transition.go），手动清整域要连负缓存一起。
+			e.modelCooldowns = nil
+			changed = true
+		}
+	} else if _, exists := e.modelCooldowns[model]; exists {
+		delete(e.modelCooldowns, model)
+		if len(e.modelCooldowns) == 0 {
+			e.modelCooldowns = nil // 与 clearRoutingModelCooldownsLocked 同形：空表回落 nil，落盘省略
+		}
+		changed = true
+	}
+	if changed {
+		p.dirty.Store(true)
+	}
+	return true
+}
+
 // ModelBlockStatus 描述某模型在全池范围内因模型级冷却而不可选的情况。
 type ModelBlockStatus struct {
 	Blocked bool      // true = 每个非禁用账号都对该模型处于冷却中

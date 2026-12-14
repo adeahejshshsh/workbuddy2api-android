@@ -515,6 +515,8 @@ func (p *Panel) routes() {
 	// 导出凭据：与导入同构，导出的文件可直接粘回「导入 JSON」页签（见 export.go）。
 	p.route("GET /panel/api/export/accounts", p.exportAccounts)
 	p.route("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
+	// 只解冷却（可选 {"model":"..."} 只解一个模型），不碰 disabled/paused/熔断（上游 #687）。
+	p.route("POST /panel/api/accounts/{uid}/clear_cooldown", p.accountClearCooldown)
 	p.route("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
 	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
 	p.route("POST /panel/api/accounts/{uid}/group", p.accountGroup)
@@ -1372,6 +1374,31 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// accountClearCooldown 只解冷却：body 可选 {"model":"glm-5.3"}，给了就只删该模型
+// 的冷却条目；不给则清整个冷却域（账号级 until + 全部模型条目）。
+//
+// 与 accountRevive 的分工是刻意的：revive 是「无条件恢复」（含 disabled / paused /
+// 熔断），本入口只碰冷却，解一个模型的 6004 不该把禁用号顺带放回池子。
+func (p *Panel) accountClearCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req) // 空 body / 非法 JSON 按「清整个冷却域」处理
+	}
+	// 面板展示的模型名可能是 routeModel 形态（"global:xxx"），而 modelCooldowns
+	// 的键是裸名（handler.applyErrorPolicy 写入前 SplitRealmPrefix 过）。
+	_, model := upstream.SplitRealmPrefix(strings.TrimSpace(req.Model))
+	p.cfg.Pool.ClearCooldown(uid, model)
+	log.Printf("panel: clear_cooldown uid=%s model=%q（人工解冷却，不动禁用/暂停/熔断）", uid, model)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "model": model})
 }
 
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
