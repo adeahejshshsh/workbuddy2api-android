@@ -2,6 +2,33 @@
 
 ## 未发布
 
+### 同步上游：CN billing 主域 401 换域重试（`d2c7ff71` + `138e8028`）
+
+现场依据：个别账号在**主域**回 401，换到同族另一个官方域直接 200（`docs/workbuddy.md` §五；
+另见本仓 `IsGatewayUnauthorized` 注释里「同 token /v3/config 200、/v2/* 全 401」）。
+
+**默认关闭** —— 这是把用户 token 发到另一台主机，属于凭证外发，不该由程序替运维决定：
+
+```json
+"cn": {
+  "billing_fallback": ["https://www.codebuddy.cn", "https://copilot.tencent.com"]
+}
+```
+
+- 只在 realm=cn、且主域返回 **401 + 判 session 失效（`ErrSessionDead`）** 时按顺序重试；
+  401 带 11140/14017 等业务码已被归类为账号故障，换域救不了它，重打只是多泄露一次 token。
+- 显式配 `cn.billing_base`（自建/反代）时**强制关掉换域**：备用域是官方站点，不能让 token
+  被发到运维没选中的主机上。`applyCNBase` 里顺序即语义（先 fallback 后 base 覆盖）。
+- 换域时 `X-Domain` 改成**实际目标**主机名（`hostOf`）：拿主域名去打备用域是自相矛盾的形态。
+- 请求体是 `io.Reader` 只能用一次，所以每次尝试都重新构造（`billingJSONAt`）。
+- 主域与候选都去尾斜杠：否则 `https://x.cn/` + `/v2/report` 拼成双斜杠，去重也会把同一台
+  主机当成两台。
+
+`cn.billing_fallback` 进 `restartRequiredFields`（同样只在装配期写进上游 client）。
+
+测试：换域成功（X-Domain 指向备用域）、11140 不换域、候选去重、默认空、config 三条
+（默认关/显式配/显式 base 清空 fallback）。全量 30/30、`check_*.py` 14/14。
+
 ### 同步上游：`/v1/models` 支持 Anthropic 形状（`c02ffb33` 的 listing 部分）
 
 官方 Anthropic SDK 列模型读的是 `{data:[{type,id,display_name,created_at}], has_more,
