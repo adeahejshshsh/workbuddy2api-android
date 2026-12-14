@@ -9,6 +9,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cst"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"log"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,6 +184,14 @@ type Scheduler struct {
 	// StartBalanceRefresh 都新起一个 goroutine，配置重载/重复装配会让多个余额循环
 	// 并存，同一周期把全池余额查询扇出多遍（每遍都是一次真实上游调用）。
 	balanceStarted atomic.Bool
+	// balanceDueMu/balanceDueAt 后台余额刷新的「分档到期」记账（uid → 本轮被排上的时刻）。
+	// 活跃号每轮都到期，空闲号每 balanceIdleRefreshEvery 轮才到期一次。
+	balanceDueMu sync.Mutex
+	balanceDueAt map[string]time.Time
+	// balanceLimitMu/balanceLimit 各 realm 的余额查询 429 连击与退避。上游已经在
+	// 限流时继续按分钟级刷，只会延长封锁，故整域停刷一段时间。
+	balanceLimitMu sync.Mutex
+	balanceLimit   map[string]*balanceRealmLimit
 	balanceLoops   atomic.Int32
 
 	// batchWG 在飞的排程批次（审查 C7-006/P-08）：此前到点批次是裸 go func，
@@ -1160,6 +1169,118 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, selective bool) {
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
+// 余额刷新的活跃/空闲分档与渠道级 429 退避（上游 #366 → modelmux 的
+// refreshIntervalOf / nextRateLimitState）。
+//
+// 为什么需要：此前每一轮（默认 5 分钟）都把全池启用号查一遍，不管它是刚服务过流量
+// 还是闲了一整天。额度查询本身也是一次上游登录态请求：闲置号按活跃节奏查只会白烧
+// 请求、并抬高被按查询频率限流的概率；真撞上 429 之后继续按原节奏刷，还会把限流
+// 窗口越拖越长。
+//
+// 两条判据，都不新增对外配置：
+//   - 分档：最近 balanceActiveWindow 内服务过流量（或当前在途）算活跃，每轮都刷；
+//     其余算空闲，每 balanceIdleRefreshEvery 轮刷一次（首见的号立即刷）。
+//   - 429 退避：同一 realm 连续 balanceRateLimitStreak 轮全部 429 → 整域停刷
+//     balanceRateLimitBackoff，退避期内一次查询都不发；任意一次成功即清零。
+const (
+	// balanceIdleRefreshEvery 空闲号每几轮查一次余额（以 balanceInterval 为单位）。
+	balanceIdleRefreshEvery = 3
+	// balanceActiveWindow 判活跃的窗口：最近一次成功出站在这个窗口内即视为活跃。
+	balanceActiveWindow = 30 * time.Minute
+	// balanceRateLimitStreak 同一 realm 连续几轮余额查询全 429 后整域停刷。
+	balanceRateLimitStreak = 2
+	// balanceRateLimitBackoff 整域停刷时长。
+	balanceRateLimitBackoff = 10 * time.Minute
+)
+
+// balanceRealmLimit 一个 realm 的余额查询 429 连击与退避截止（仅进程内，重启清零）。
+type balanceRealmLimit struct {
+	streak int
+	until  time.Time
+}
+
+// balanceTickInterval 后台刷新的基准间隔。循环没起（测试 / 手动入口）时按配置缺省
+// 5 分钟算，分档尺度不会因为 balanceInterval=0 退化成「永远到期」。
+func (s *Scheduler) balanceTickInterval() time.Duration {
+	if d := time.Duration(s.balanceInterval.Load()); d > 0 {
+		return d
+	}
+	return 5 * time.Minute
+}
+
+// balanceAccountActive 报告账号最近是否还在服务流量（决定分档）。
+func balanceAccountActive(st pool.Status, now time.Time) bool {
+	if st.InFlight > 0 {
+		return true
+	}
+	return !st.LastSuccessTime.IsZero() && now.Sub(st.LastSuccessTime) < balanceActiveWindow
+}
+
+// balanceDue 报告该账号本轮是否到期；到期即记账，同一轮里并发 goroutine 不会重复查。
+func (s *Scheduler) balanceDue(uid string, active bool, now time.Time, interval time.Duration) bool {
+	every := interval
+	if !active {
+		every *= balanceIdleRefreshEvery
+	}
+	s.balanceDueMu.Lock()
+	defer s.balanceDueMu.Unlock()
+	if t, ok := s.balanceDueAt[uid]; ok && now.Sub(t) < every {
+		return false
+	}
+	if s.balanceDueAt == nil {
+		s.balanceDueAt = make(map[string]time.Time)
+	}
+	s.balanceDueAt[uid] = now
+	return true
+}
+
+// balanceLimitUntil realm 的 429 退避截止（零值 = 未退避）。
+func (s *Scheduler) balanceLimitUntil(realm string, now time.Time) time.Time {
+	s.balanceLimitMu.Lock()
+	defer s.balanceLimitMu.Unlock()
+	st := s.balanceLimit[realm]
+	if st == nil || !st.until.After(now) {
+		return time.Time{}
+	}
+	return st.until
+}
+
+// noteBalanceQueryResult 记一轮某个 realm 的查询结果（每轮只记一次，不是每号一次）：
+// 429 累加连击、到阈值设置退避；任意成功清零。返回新设置的退避截止（未触发为零值）。
+func (s *Scheduler) noteBalanceQueryResult(realm string, rateLimited bool, now time.Time) time.Time {
+	s.balanceLimitMu.Lock()
+	defer s.balanceLimitMu.Unlock()
+	if s.balanceLimit == nil {
+		s.balanceLimit = make(map[string]*balanceRealmLimit)
+	}
+	st := s.balanceLimit[realm]
+	if st == nil {
+		st = &balanceRealmLimit{}
+		s.balanceLimit[realm] = st
+	}
+	if !rateLimited {
+		st.streak, st.until = 0, time.Time{}
+		return time.Time{}
+	}
+	st.streak++
+	if st.streak < balanceRateLimitStreak {
+		return time.Time{}
+	}
+	if !st.until.After(now) {
+		st.until = now.Add(balanceRateLimitBackoff)
+	}
+	return st.until
+}
+
+// balanceRateLimited 报告余额查询失败是否属于上游限流（HTTP 429 或业务码限流）。
+func balanceRateLimited(err error) bool {
+	var ue *upstream.Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	return ue.Status == http.StatusTooManyRequests || ue.Kind == upstream.ErrSoftRate
+}
+
 func (s *Scheduler) RunBalanceRefreshNow() { s.RunBalanceRefreshNowCtx(context.Background()) }
 
 // RunBalanceRefreshNowCtx 带 ctx 的余额刷新（bug B14）：sem 抢占与账号间节流都可取消，
@@ -1168,15 +1289,23 @@ func (s *Scheduler) RunBalanceRefreshNow() { s.RunBalanceRefreshNowCtx(context.B
 // 这是**手动**入口（面板「刷新余额」）：不做人味化错峰 —— 人点的刷新本身就是人味，
 // 而且让按钮背后的操作凭空慢出几十秒（错峰窗口可达 frac×间隔）毫无意义。
 func (s *Scheduler) RunBalanceRefreshNowCtx(ctx context.Context) {
-	s.runBalanceRefreshNowCtx(ctx, false)
+	s.runBalanceRefreshNowCtx(ctx, false, false)
+}
+
+// runBalanceRefreshDue 后台周期入口：只刷本轮到期的号（活跃/空闲分档），并整域跳过
+// 429 退避中的 realm。面板手动刷新**不**走这里（人点的操作要立即全量生效）。
+func (s *Scheduler) runBalanceRefreshDue(ctx context.Context) {
+	s.runBalanceRefreshNowCtx(ctx, true, true)
 }
 
 // runBalanceRefreshNowCtx 实际执行体。spread=true 时按 humanize 窗口把账号起跑错开
 // （仅后台周期路径用：要打散的是机械节拍，不是人点的操作）。
-func (s *Scheduler) runBalanceRefreshNowCtx(ctx context.Context, spread bool) {
+func (s *Scheduler) runBalanceRefreshNowCtx(ctx context.Context, spread, dueOnly bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	now := time.Now()
+	interval := s.balanceTickInterval()
 	var wg sync.WaitGroup
 	// 并发闸门（review P1-11）：此前每个账号一个 goroutine，46 个号就是 46 路并发
 	// 打上游；余额刷新默认每 5 分钟一轮，多账号部署下会与 chat 请求争同一个出口
@@ -1198,6 +1327,25 @@ func (s *Scheduler) runBalanceRefreshNowCtx(ctx context.Context, spread bool) {
 		stagger = spreadIntervalStagger(time.Duration(s.balanceInterval.Load()), s.balanceJitterFrac())
 		roundStart = time.Now()
 	}
+	// 每个 realm 本轮的结果（成功 / 429），轮末统一更新连击。
+	type realmOutcome struct{ ok, limited bool }
+	var outMu sync.Mutex
+	outcomes := map[string]*realmOutcome{}
+	noteRealm := func(realm string, err error) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		o := outcomes[realm]
+		if o == nil {
+			o = &realmOutcome{}
+			outcomes[realm] = o
+		}
+		switch {
+		case err == nil:
+			o.ok = true
+		case balanceRateLimited(err):
+			o.limited = true
+		}
+	}
 dispatch:
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
@@ -1206,6 +1354,15 @@ dispatch:
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
+		}
+		realm := a.Realm()
+		if dueOnly {
+			if until := s.balanceLimitUntil(realm, now); !until.IsZero() {
+				continue // 该域还在 429 退避里：连查都不查
+			}
+			if !s.balanceDue(st.UID, balanceAccountActive(st, now), now, interval) {
+				continue
+			}
 		}
 		// 取消时不要提前 return（bug #10）：已经起飞的 goroutine 还在跑并占着 sem，
 		// 提前返回会让下一轮再建一个新 sem，老一批与新一批并发叠加 = 闸门失效。
@@ -1229,7 +1386,7 @@ dispatch:
 			break dispatch
 		}
 		wg.Add(1)
-		go func(a *auth.Auth, uid string) {
+		go func(a *auth.Auth, uid, realm string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			// 内层 goroutine 同样要兜底（bug 1）：否则单个号的响应解析异常 = 整进程退出。
@@ -1239,6 +1396,9 @@ dispatch:
 				}
 			}()
 			remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiryCtx(ctx, a, expiringSoon)
+			if dueOnly {
+				noteRealm(realm, err)
+			}
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.NicknameValue()), err)
 				// 401 的登录态求证（见 balance_401.go）：余额刷新是池内唯一的分钟级健康
@@ -1257,9 +1417,22 @@ dispatch:
 					log.Printf("balance-sample %s: credits=%d", uid, remain)
 				}
 			}
-		}(a, st.UID)
+		}(a, st.UID, realm)
 	}
 	wg.Wait()
+	// 轮末统一记连击：本轮有任一成功即清零；整轮全 429 才 +1（按**轮**计而不是按号计，
+	// 否则一个 realm 里 2 个号同时 429 就算「连续两轮被限流」，退避来得太早）。
+	for realm, o := range outcomes {
+		switch {
+		case o.ok:
+			s.noteBalanceQueryResult(realm, false, time.Now())
+		case o.limited:
+			if until := s.noteBalanceQueryResult(realm, true, time.Now()); !until.IsZero() {
+				log.Printf("WARN: balance 域 %s 连续 %d 轮 429 → 停刷余额 %s（上游已在限流，继续按分钟级刷只会延长封锁）",
+					realm, balanceRateLimitStreak, balanceRateLimitBackoff)
+			}
+		}
+	}
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
@@ -1344,7 +1517,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 						// 必须用 Ctx 版本（bug-05）：无 ctx 版固定 Background，
 						// SIGTERM 后 sem 抢占与账号间请求都不会被打断，最多拖 46×30s，
 						// 把最后一次 Flush 挤进强杀窗口（正是 run.sh 8s 预算要保护的）。
-						s.runBalanceRefreshNowCtx(ctx, true) // 后台周期：打散机械节拍
+						s.runBalanceRefreshDue(ctx) // 后台周期：打散机械节拍 + 只刷到期号
 					}()
 				}
 			}

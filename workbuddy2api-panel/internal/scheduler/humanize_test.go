@@ -130,7 +130,7 @@ func TestRunBalanceRefreshStaggerTotalBounded(t *testing.T) {
 	const window = 500 * time.Millisecond
 	// 正确实现：总耗时 ≈ 窗口（末号到点后立即派发）；累加实现：8×平均 250ms = 2s。
 	start := time.Now()
-	s.runBalanceRefreshNowCtx(context.Background(), true)
+	s.runBalanceRefreshNowCtx(context.Background(), true, false)
 	elapsed := time.Since(start)
 	if elapsed > 3*window {
 		t.Fatalf("错峰总耗时 %v 超过 3×窗口(%v) —— 偏移被累加了（应为绝对目标时刻）", elapsed, window)

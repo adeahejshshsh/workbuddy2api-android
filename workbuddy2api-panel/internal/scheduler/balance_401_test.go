@@ -182,7 +182,7 @@ func TestBalanceRefreshWiresAuthFailureProbe(t *testing.T) {
 
 	// 阈值次刷新：每轮余额 401 → refresh 判死 → 累计 session dead。
 	for i := 0; i < pool.SessionDeadThreshold(); i++ {
-		s.runBalanceRefreshNowCtx(context.Background(), false)
+		s.runBalanceRefreshNowCtx(context.Background(), false, false)
 	}
 	f.mu.Lock()
 	refreshCalls := f.refresh
