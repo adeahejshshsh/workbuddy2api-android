@@ -51,6 +51,126 @@ func bareRealmChoice(pref, bare string, cnIDs, glNames []string, capCN, capGL in
 	return "cn"
 }
 
+// routeModelTarget 返回裸模型名命中的第一条路由目标（可带 cn:/global: 前缀）。
+// ok=false 表示不路由。catalog 门（override_catalog=false）见 routeCandidate。
+//
+// 与 models.aliases 的分工：aliases 是「客户端名 → 真实名」的改名，命中后响应
+// model 回显客户端原名；routes 是运维改道：有序首命中、显式 cn:/global: 点名永远
+// 优先、默认不劫持目录里已有的模型，响应 model 按上游实际值返回。两者同时配置时
+// routes 优先（命中即跳过 aliases），见 handler.chatCompletions。
+func (h *Handler) routeModelTarget(bare string) (string, bool) {
+	routes := h.loadLive().ModelRoutes
+	if routes == nil {
+		// Live 为 nil 的裸用/测试路径：回落到构造期静态字段（与 modelAlias 同口径）。
+		routes = h.cfg.ModelsRoutes
+	}
+	if bare == "" || len(routes) == 0 {
+		return "", false
+	}
+	for _, rt := range routes {
+		if rt.Match == "" || rt.Target == "" {
+			continue // 配置校验已拦；裸用/测试路径兜底
+		}
+		if !wildcardMatch(rt.Match, bare) {
+			continue
+		}
+		if !rt.OverrideCatalog && !h.routeCandidate(bare) {
+			continue
+		}
+		return rt.Target, true
+	}
+	return "", false
+}
+
+// routeCandidate 报告裸名是否属于「目录里没有」的可兜底名字。override_catalog=false
+// 的规则只改这类名字：目录里已有的模型是调用方明确点到的，不该被一条 `*` 规则劫持。
+//
+// 目录未知时不改（返回 false)：判断不了就不动，宁可维持现状 —— 否则上游目录探测
+// 故障期间，一条 "*" 兜底规则会把整池请求打到规则目标上。两域目录都未知才算
+// 「判断不了」；只缺一个域时，缺的那域按「没有」处理（且 global 目录只在已启用
+// global 时才需要）。
+func (h *Handler) routeCandidate(bare string) bool {
+	if h.cfg.Upstream == nil {
+		return false
+	}
+	cn := h.fetchDynamicModels()
+	if len(cn) == 0 && !h.cfg.GlobalEnabled {
+		return false
+	}
+	for _, mi := range cn {
+		if mi.ID == bare {
+			return false
+		}
+	}
+	if h.cfg.GlobalEnabled {
+		names := h.cfg.Upstream.GlobalModelsSnapshot()
+		if len(names) == 0 {
+			names, _ = h.fetchGlobalModels()
+		}
+		if len(names) == 0 && len(cn) == 0 {
+			return false
+		}
+		for _, name := range names {
+			if name == bare {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// routedModelEntries 把「精确 match（不含通配）+ 规则确实命中 + 目标条目在本次可见
+// 列表里」的路由名追加到 /v1/models：克隆目标条目、id 换成 match、附 routed_to。
+// 不改既有条目；match 重复只列一次（首条规则优先级由 routeModelTarget 保证）。
+func (h *Handler) routedModelEntries(listed []map[string]any) []map[string]any {
+	routes := h.loadLive().ModelRoutes
+	if routes == nil {
+		routes = h.cfg.ModelsRoutes
+	}
+	if len(listed) == 0 || len(routes) == 0 {
+		return listed
+	}
+	byID := make(map[string]map[string]any, len(listed))
+	for _, e := range listed {
+		if id, _ := e["id"].(string); id != "" {
+			byID[id] = e
+		}
+	}
+	seen := make(map[string]bool, len(routes))
+	for _, rt := range routes {
+		match := strings.TrimSpace(rt.Match)
+		if match == "" || strings.ContainsAny(match, "*?") || strings.Contains(match, ":") {
+			continue
+		}
+		key := strings.ToLower(match)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		target, ok := h.routeModelTarget(match)
+		if !ok {
+			continue
+		}
+		realm, bare := resolveModel(target)
+		// 客户端名字本身被 hidden 时不再透出（目标可见 ≠ 允许用这个别名点名）。
+		if h.modelHidden(realm, match) {
+			continue
+		}
+		src := byID[realm+":"+bare]
+		if src == nil {
+			continue
+		}
+		entry := make(map[string]any, len(src)+1)
+		for k, v := range src {
+			entry[k] = v
+		}
+		entry["id"] = match
+		entry["routed_to"] = target
+		listed = append(listed, entry)
+	}
+	return listed
+}
+
 // bareRealmRoute 裸名请求的实际出站域。从 livecfg 快照读偏好档；关掉 global
 // 逃生门（features.global_enabled）时偏好无从谈起，直接回 cn。
 func (h *Handler) bareRealmRoute(bare string) string {

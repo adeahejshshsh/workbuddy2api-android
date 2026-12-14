@@ -65,6 +65,10 @@ type Snapshot struct {
 	// ModelAliases 客户端名 → 真实模型名（键已归一化为小写 "realm:裸名"；
 	// 裸名配置同时登记 cn/global 两个域）。nil = 不映射。issue #30。
 	ModelAliases map[string]string
+	// ModelRoutes 模型路由表（config models.routes，对齐上游 #20）：按顺序取第一条
+	// 命中，把客户端发的裸模型名改写到目标域/模型。规则只在客户端没写 cn:/global:
+	// 前缀时生效。nil = 不路由（现状零变化）。切片只读共享。
+	ModelRoutes []ModelRoute
 	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
 	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
 	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
@@ -220,6 +224,16 @@ func splitHiddenRealm(m string) (realm, bare string, ok bool) {
 	return "", m, false
 }
 
+// ModelRoute 一条模型路由：客户端发的裸模型名匹配 Match（只认 * / ? 通配，大小写
+// 不敏感）时改用 Target。Target 可带 cn: / global: 前缀锁定域，不带则只换名。
+// OverrideCatalog 为 true 时，即使目标域目录里已有同名裸模型也强制改写（把裸名
+// 钉到指定渠道）；false 时只在目录里没有这个名字时才生效（兜底规则不劫持既有模型）。
+type ModelRoute struct {
+	Match           string `json:"match"`
+	Target          string `json:"target"`
+	OverrideCatalog bool   `json:"override_catalog,omitempty"`
+}
+
 // Store 整体替换快照。
 //
 // 审查（热快照口径）：快照承诺「不可变」，但 map 字段此前与调用方**共享引用** ——
@@ -229,6 +243,7 @@ func splitHiddenRealm(m string) (realm, bare string, ok bool) {
 func (h *Holder) Store(s Snapshot) {
 	s.ModelFallback = cloneStringMap(s.ModelFallback)
 	s.ModelAliases = cloneStringMap(s.ModelAliases)
+	s.ModelRoutes = cloneModelRoutes(s.ModelRoutes)
 	s.ThinkingModelDefaults = cloneStringMap(s.ThinkingModelDefaults)
 	if s.HiddenModels != nil {
 		m := make(map[string]struct{}, len(s.HiddenModels))
@@ -238,6 +253,17 @@ func (h *Holder) Store(s Snapshot) {
 		s.HiddenModels = m
 	}
 	h.p.Store(&s)
+}
+
+// cloneModelRoutes 复制路由切片；nil 保持 nil（调用方用 nil 判定「没配」）。
+// 元素是值类型，切片 copy 即深拷贝。
+func cloneModelRoutes(in []ModelRoute) []ModelRoute {
+	if in == nil {
+		return nil
+	}
+	out := make([]ModelRoute, len(in))
+	copy(out, in)
+	return out
 }
 
 // cloneStringMap 复制 map；nil 保持 nil（调用方用 nil 判定「没配」）。
