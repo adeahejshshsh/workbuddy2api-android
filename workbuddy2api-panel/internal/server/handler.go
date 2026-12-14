@@ -906,10 +906,18 @@ const (
 
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
+//
+// 同一个端点两种协议共用（withDualAuth）：带 anthropic-version / ?beta 的请求走
+// Anthropic 形状（见 listing.go 的 anthropicModelList），其余照旧 object:list。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	entries := h.modelList()
+	if wantsAnthropicModelShape(r) {
+		writeJSON(w, http.StatusOK, anthropicModelList(entries, h.loadLive().ModelAliases))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   h.modelList(),
+		"data":   entries,
 	})
 }
 

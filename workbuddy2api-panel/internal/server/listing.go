@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -61,4 +63,101 @@ func hasEffort(efforts []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// anthropicModelCreatedAt 固定时间戳：上游目录没有 created 字段，Anthropic 只要求
+// 是 RFC3339 串；不按请求时间生成 —— 同一份目录每次列的 created_at 必须稳定。
+const anthropicModelCreatedAt = "2025-01-01T00:00:00Z"
+
+// wantsAnthropicModelShape 报告这次 /v1/models 是否按 Anthropic 形状回。
+//
+// 两种识别方式都认：官方 SDK 一定带 anthropic-version 头；手写客户端图省事会用
+// ?beta 查询串（上游同款开关）。
+func wantsAnthropicModelShape(r *http.Request) bool {
+	if r.Header.Get("anthropic-version") != "" {
+		return true
+	}
+	return r.URL.Query().Has("beta")
+}
+
+// anthropicModelList 把 modelList 的条目与 models.aliases 映射成 Anthropic
+// ListModelsResponse 形状。
+//
+// id 保留 cn: / global: 前缀：那是网关的路由信息（resolveModel），剥掉后 global:
+// 模型会被裸名送到 cn（11102）。这些 id 原样回传 /v1/messages 可用。
+//
+// 别名键已由 livecfg.NormalizeModelAliases 归一化成 `realm:小写名`：
+//   - cn:x 出裸名 x（裸名默认走 cn，能命中）；
+//   - 裸名配置会同时展开出 cn:x / global:x 两个同目标键，只出一条裸名；
+//   - 只在 global 域配置的别名出 global:x（裸名在 cn 解不到它）；
+//   - 通配键（claude-*）是模式不是模型 id，跳过。
+//
+// limit / after_id 不实现分页：上游同样忽略，has_more 恒 false，客户端一次拿全量。
+func anthropicModelList(entries []map[string]any, aliases map[string]string) map[string]any {
+	data := make([]map[string]any, 0, len(entries)+len(aliases))
+	seen := make(map[string]struct{}, len(entries)+len(aliases))
+	add := func(id, name string) {
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		if name == "" {
+			name = id
+		}
+		data = append(data, map[string]any{
+			"type":         "model",
+			"id":           id,
+			"display_name": name,
+			"created_at":   anthropicModelCreatedAt,
+		})
+	}
+
+	// 真实模型：沿用 modelList 的 id/name（已含域前缀与黑/白名单过滤）。
+	for _, e := range entries {
+		id, _ := e["id"].(string)
+		name, _ := e["name"].(string)
+		add(id, name)
+	}
+
+	keys := make([]string, 0, len(aliases))
+	for key := range aliases {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys) // map 无序；固定顺序让客户端与测试拿到稳定列表
+	for _, key := range keys {
+		if strings.ContainsAny(key, "*?") {
+			continue
+		}
+		if bare, ok := strings.CutPrefix(key, "cn:"); ok {
+			add(bare, bare)
+			continue
+		}
+		if bare, ok := strings.CutPrefix(key, "global:"); ok {
+			// 裸名配置自动展开成 cn:/global: 两个同目标键：裸名已在上一支出过。
+			// 显式配了两域不同目标（cn:opus=a、global:opus=b）时目标不同，照常各出一条。
+			if t, hasCN := aliases["cn:"+bare]; hasCN && t == aliases[key] {
+				continue
+			}
+			add(key, key)
+			continue
+		}
+		add(key, key) // 理论到不了：NormalizeModelAliases 会补域前缀
+	}
+
+	out := map[string]any{
+		"data":     data,
+		"has_more": false,
+	}
+	// first_id / last_id：空目录时为 null（Anthropic 契约要求这两个键存在）。
+	if n := len(data); n > 0 {
+		out["first_id"] = data[0]["id"]
+		out["last_id"] = data[n-1]["id"]
+	} else {
+		out["first_id"] = nil
+		out["last_id"] = nil
+	}
+	return out
 }
