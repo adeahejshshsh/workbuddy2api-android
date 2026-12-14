@@ -227,6 +227,8 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	// 覆盖已有凭据的号先收集，循环后统一有界并发求证（见 verifyImportOverwrites）：
 	// 串行时几百个号每个都要等一次 refresh，请求会先被反代/浏览器掐断。
 	var toVerify []importAcct
+	// pending 本批待落盘（新建 + 静态 Key 覆盖）：备份拍完后再统一提交。
+	var pending []importAcct
 	var vmu sync.Mutex // 保护 imported/skipped/errs/warnings：求证回调并发进来
 
 	// postImport 后置动作（签到/注册激活/领 trial/查余额）丢到后台（bug #23 / bug 18）：
@@ -417,6 +419,21 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			toVerify = append(toVerify, ia)
 			continue
 		}
+		pending = append(pending, ia)
+	}
+
+	// 批次备份：所有待写盘的名额（新建 + 覆盖）先在 auth_dir 同级留一份原件快照，
+	// 再开始落盘。备份失败就整批中止 —— 宁可不导，也不留「写了一半又没有原件」的状态。
+	backupID := ""
+	if items := transferBackupItems(p, pending, toVerify); len(items) > 0 {
+		man, berr := p.createTransferBackup("import", items)
+		if berr != nil {
+			writeErr(w, http.StatusInternalServerError, "create transfer backup: "+berr.Error())
+			return
+		}
+		backupID = man.ID
+	}
+	for _, ia := range pending {
 		vmu.Lock()
 		commit(ia, false)
 		vmu.Unlock()
@@ -457,6 +474,8 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		"skipped":  skipped,
 		"errors":   errs,
 		"warnings": warnings, // 已入池但凭据没能落盘的号（新令牌只在内存里）
+		// backup_id 供「导错了整批回滚」：面板把它连同这次结果一起展示。
+		"backup_id": backupID,
 	})
 }
 
