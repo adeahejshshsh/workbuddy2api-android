@@ -2,6 +2,29 @@
 
 ## 未发布
 
+### 同步上游：`/v1/models` 支持 Anthropic 形状（`c02ffb33` 的 listing 部分）
+
+官方 Anthropic SDK 列模型读的是 `{data:[{type,id,display_name,created_at}], has_more,
+first_id, last_id}`，不是 OpenAI 的 `{object:"list",data:[…]}`。同一个端点靠
+`anthropic-version` 头或 `?beta` 查询串分流（鉴权早已由本仓的 `withDualAuth` 覆盖
+`x-api-key`，这次只补**形状**）。
+
+两个坑写死在实现里：
+
+1. **id 保留 `cn:` / `global:` 前缀** —— 剥掉后 `global:` 模型会被裸名送到 cn（11102）。
+   这些 id 原样回传 `/v1/messages` 可用。
+2. **`created_at` 是常量** `2025-01-01T00:00:00Z` —— 上游目录没有该字段，按请求时间生成
+   会让客户端每次刷新都看到「模型刚被创建」。
+
+别名映射：`cn:x` 出裸名 `x`（裸名默认走 cn，能命中）；裸名配置自动展开的 `cn:/global:`
+同目标键只出一条；**只在 global 配的别名出 `global:x`**（裸名在 cn 解不到它）；通配键
+（`claude-*`）是模式不是 id，跳过。`limit` / `after_id` 不实现分页，`has_more` 恒 false。
+
+**没有跟的部分：CORS 层**。同一条提交还给本机页面（`file://` / `null` / localhost）回
+`Access-Control-*`，并配套一个 `applyCORS`；本仓 `handler.go` 里**一处 `Origin` 处理都没有**。
+要不要支持浏览器跨域是产品决定（本仓过往定位是同源面板 + Android 端），不夹在同步里做 ——
+`13884462`（CORS 来源收紧）同样等这个决定。
+
 ### 同步上游：会话头稳定会话键（`ec3ca640`）
 
 内容派生键（system + 首条 user）在客户端**压缩上下文**后必然漂移：system 被换成摘要、
