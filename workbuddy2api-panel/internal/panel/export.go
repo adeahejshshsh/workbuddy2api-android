@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -82,6 +83,43 @@ func (p *Panel) exportAccounts(w http.ResponseWriter, r *http.Request) {
 			DisabledReason: st.DisabledReason,
 			Paused:         st.Paused,
 		})
+	}
+
+	// ZIP 形态（上游 #362）：一次性搬多个号时打成一个包，导入侧按成员逐个解析。
+	// 包里除了 accounts.json 还带一张 _manifest.tsv —— 用户解压后一眼能看出这份包
+	// 是哪台机器、什么时候、多少个号导出的（导入侧忽略非 .json 成员）。
+	if r.URL.Query().Get("format") == "zip" {
+		body, merr := json.MarshalIndent(out, "", "  ")
+		if merr != nil {
+			writeErr(w, http.StatusInternalServerError, "marshal: "+merr.Error())
+			return
+		}
+		now := time.Now()
+		var man strings.Builder
+		man.WriteString("id\tnickname\trealm\rexpires_at\n")
+		for _, a := range out {
+			man.WriteString(a.ID + "\t" + a.Nickname + "\t" + a.Realm + "\t" + strconv.FormatInt(a.ExpiresAt, 10) + "\n")
+		}
+		man.WriteString("# exported_at\t" + now.Format(time.RFC3339) + "\n")
+		man.WriteString("# accounts\t" + strconv.Itoa(len(out)) + "\n")
+		pkg, zerr := buildTransferZip([]transferEntry{
+			{name: "accounts.json", data: body},
+			{name: "_manifest.tsv", data: []byte(man.String())},
+		})
+		if zerr != nil {
+			writeErr(w, http.StatusInternalServerError, "zip: "+zerr.Error())
+			return
+		}
+		name := "workbuddy-accounts-" + now.Format("20060102-1504") + ".zip"
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		w.Header().Set("Cache-Control", "no-store")
+		if _, werr := w.Write(pkg); werr != nil {
+			log.Printf("panel: 导出 ZIP 写响应失败: %v", werr)
+			return
+		}
+		log.Printf("panel: 已导出 %d 个账号凭据为 ZIP（未记录任何 token）", len(out))
+		return
 	}
 
 	// 文件名带时间戳：多次导出不互相覆盖，也便于和 Release 的构建时间对照。
