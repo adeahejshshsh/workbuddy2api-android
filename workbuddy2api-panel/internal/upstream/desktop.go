@@ -89,26 +89,22 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"product":      "SaaS",
 		// 三元组是**打包期常量**（commit / releaseDate 无法从版本号推导），只能跟着
 		// 分发包重采。本仓这套指纹不分档（CN / GL 共用一份），取的是 CN 分发包的值：
-		// 2026-12-12 按 5.12.3 分发包重采，来源同旧值口径 —— cli/product.json 的
-		// genieVersion / commit / date：
+		// 2026-12-16 按 5.13.1 分发包与 /v2/report 真机 body 双证：
 		//
-		//	genieVersion = 5.12.3
-		//	commit       = ecf7b820832c1ea9d8139651012fe64f67514636
-		//	date         = 2026-12-02T17:49:27.233Z → 1796233767233
+		//	genieVersion = 5.13.1
+		//	commit       = 61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b
+		//	date         = 2026-12-10T10:24:08.490Z → 1796898248490
 		//
-		// 旧值（5.11.3：ecace0f7… / 1794502169764）来自 5.11.3 分发包；再旧的 5.9.3
-		// 三元组来自真机 /v2/report 的 7 条事件。新值只有静态证据（没抓 5.12.3 真机的
-		// 上报事件），releaseDate 取 product.json 的 date 而非报告事件值 —— 两者历史上
-		// 相差约 5s。抓到新版真机事件后按实测覆盖。
-		"releaseDate": int64(1796233767233),
-		"commit":      "ecf7b820832c1ea9d8139651012fe64f67514636",
+		// 国际侧 5.12.5 的三元组（fa32a818… / 1797266420316）本仓有意不分档，未采用。
+		"releaseDate": int64(1796898248490),
+		"commit":      "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b",
 		"ideName":     "WorkBuddy",
 		"ideType":     "WorkBuddy",
-		"ideVersion":  "5.12.3",
+		"ideVersion":  "5.13.1",
 		"machineId":   deriveID(a, "machine"),
 		"sessionId":   deriveID(a, "session"),
 		"extName":     "workbuddy-desktop",
-		"extVersion":  "5.12.3",
+		"extVersion":  "5.13.1",
 		"os":          "win32",
 		"arch":        "x64",
 		"osVersion":   "10.0.26220",

@@ -9,7 +9,7 @@
 //	testdata/official_chat_head.txt        46 头，chat 链
 //	testdata/official_report_cn_head.txt   14 头，/v2/report（CN 5.11.3 含 X-Client-*）
 //	testdata/official_chat_busy_head.txt   14 头，/v2/chat/busy
-//	testdata/official_v3config_head.txt    12 头，/v3/config
+//	testdata/official_v3config_head.txt    13 头（CN 5.13.1 含 X-Requested-With），/v3/config
 //
 // 数字是夹具里**头行的实际条数**（含 Content-Length / Host / Connection 这些由
 // net/http 追加的传输层行）——改夹具时一起改，别让它变成没人核对的装饰。
@@ -115,20 +115,17 @@ var officialHeadOrder = map[string][]string{
 	},
 	"/v3/config": {
 		"Accept",
+		"Authorization",
+		"X-Product",
+		"X-Requested-With",
 		"Connection",
-		// /v3/config 是 issue #257 抓包里 3/3 条都带 X-Client-* 的路径之一。
+		"X-Request-ID",
 		"X-Client-Version",
 		"X-Client-Platform",
 		"X-Client-Product",
-		// 真机这条族本来就有 Authorization / X-User-Id / X-Domain（RPC 族同款），
-		// 顺序在 X-Client-* 之后、User-Agent 之前；此前本表漏列，是因为 parity 用例
-		// 手拼头没发它们（见 official_fixture_test.go 的 v3config case）。
-		"Authorization",
+		"User-Agent",
 		"X-User-Id",
 		"X-Domain",
-		"X-Product",
-		"User-Agent",
-		"X-Request-ID",
 		"Host",
 	},
 }
