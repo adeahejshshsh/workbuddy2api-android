@@ -127,6 +127,7 @@ type Event struct {
 	Status           int    `json:"status"`
 	OK               bool   `json:"ok"`
 	Outcome          string `json:"outcome"`
+	FinishReason     string `json:"finish_reason,omitempty"`
 	DurationMs       int64  `json:"duration_ms"`
 	TTFBMs           int64  `json:"ttfb_ms,omitempty"`
 	Attempts         int    `json:"attempts,omitempty"`

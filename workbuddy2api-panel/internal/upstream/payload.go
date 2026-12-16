@@ -88,6 +88,10 @@ func prepareBodyOptFull(src []byte, sanitize bool, efforts map[string][]string, 
 	// 先剔思考片段（上游 PR #159）：Codex 经 responses→chat 转换后会把
 	// reasoning_text 透传进来，上游 content 白名单不含它 → 400 code=11101。
 	dropReasoningContentParts(obj)
+	// 客户端侧提示字段（OpenAI SDK 常在 chat 请求里带）：上游不认这两个键，
+	// 纯兼容清理，原样透传只会让上游读到未知字段（hub 4b38c0b55 / 1ac984749）。
+	delete(obj, "store")
+	delete(obj, "prompt_cache_retention")
 	obj["stream"] = true
 	// max_completion_tokens → max_tokens 翻译（吸收上游 PR #116，Closes #117）：
 	// OpenAI 规范里 max_tokens 已 deprecated、max_completion_tokens 是新字段；

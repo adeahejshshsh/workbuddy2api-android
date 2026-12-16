@@ -72,6 +72,11 @@ func (h *Handler) firstAllowedGenerationImage() (string, string, bool) {
 // imageAttempts 失败换号上限（与 chat 路径同量级：图像按次人工触发，3 次足够绕开坏号）。
 const imageAttempts = 3
 
+// imageCostEstimate 出图派发前的积分预估上界（只用于「付得起吗」闸门，不用于报价）。
+// 本仓实测最贵 cn:hunyuan-image-alpha 5.71~7.26/张（按输出 token 浮动，global:hy-image-3.5 = 0.27/张），
+// 统一向上取 7.3，宁可多留一点也不把保留线打穿。
+const imageCostEstimate = 7.3
+
 // imagesGenerations / imagesEdits 共用实现；edit 决定上游路径与入参校验。
 func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	start := time.Now()
@@ -148,7 +153,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		// 选号与在途占位在同一把锁内（审查 B3）：此前用不占位的 PickExcludingForRealm，
 		// max_in_flight 对「最贵的三个端点」完全失效——单号并发可无限突破，自己打出
 		// 上游 14003，面板「在途」指标也看不见这些调用。
-		a := h.cfg.Pool.PickAcquireExcludingForRealm(tried, bare, realm)
+		a := h.cfg.Pool.PickAcquireExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
 		if a == nil {
 			break
 		}
@@ -173,6 +178,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 				// 该模型在本域没有路由。换号必然同样失败——实测 14401 会打满全池账号，
 				// 白烧上游调用；客户端还会把 502 当瞬时故障反复重试。立即透传原文回 400。
 				if requestLevelFailFastKind(ue.Kind) {
+					if ue.Kind == upstream.ErrModelMissing && h.cfg.Upstream != nil {
+						h.cfg.Upstream.MarkModelGone(realm, bare)
+					}
 					status := ue.Status
 					if status < 400 {
 						status = http.StatusBadRequest
@@ -287,7 +295,7 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			lastErr = err
 			break
 		}
-		a := h.cfg.Pool.PickAcquireExcludingForRealm(tried, bare, realm) // 占在途名额，见上
+		a := h.cfg.Pool.PickAcquireExcludingForRealmCost(tried, bare, realm, imageCostEstimate) // 占在途名额，见上
 		if a == nil {
 			break
 		}
@@ -301,6 +309,9 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			if errors.As(ierr, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
 				if requestLevelFailFastKind(ue.Kind) {
+					if ue.Kind == upstream.ErrModelMissing && h.cfg.Upstream != nil {
+						h.cfg.Upstream.MarkModelGone(realm, bare)
+					}
 					// 与账号无关的错误：换号必然同样失败
 					st.status, st.outcome = max(ue.Status, http.StatusBadRequest), "http_error"
 					return nil, ierr

@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -276,6 +277,77 @@ var imageDeadModels = map[string]bool{
 	"gpt-image-2.5-sunburst": true,
 }
 
+// knownMediaModel 报告 id 是否是已知的媒体生成模型（含已下架、只在别的域有路由的）。
+// 用于没有 tags 的目录形态（global 企业端点窄表/宽松解析、loose 回退）：那些路径读不到
+// text-to-image/text-to-video 标签，nonChatModel 判不出来，只能按这张表兜底。
+func knownMediaModel(id string) bool {
+	if imageDeadModels[id] || videoDeadModels[id] {
+		return true
+	}
+	if _, ok := imageRouteRealm[id]; ok {
+		return true
+	}
+	_, ok := videoRouteRealm[id]
+	return ok
+}
+
+// modelGoneTTL 请求实测「本域无此路由」的模型的隐藏时长。上游目录与路由不同步时
+// （目录仍列、实调 400 code=14401）隐藏一会儿；上游补回路由后自然重新露出。
+const modelGoneTTL = 30 * time.Minute
+
+// MarkModelGone 记录一次「该模型在本域无路由」的实测（14401/11102「route config
+// not found」/「service info not found」）。TTL 内不再从 /v1/models 或媒体单列露出，
+// 避免客户端照目录选一个必然 400 的模型（实测 14401 会打满全池）。
+func (c *Client) MarkModelGone(realm, model string) {
+	if c == nil {
+		return
+	}
+	key := modelGoneKey(realm, model)
+	if key == "" {
+		return
+	}
+	c.modelGoneMu.Lock()
+	defer c.modelGoneMu.Unlock()
+	if c.modelGone == nil {
+		c.modelGone = map[string]time.Time{}
+	}
+	c.modelGone[key] = time.Now()
+}
+
+// ModelGone 报告该模型在 TTL 内是否被 MarkModelGone 标过（过期即忘）。
+func (c *Client) ModelGone(realm, model string) bool {
+	if c == nil {
+		return false
+	}
+	key := modelGoneKey(realm, model)
+	if key == "" {
+		return false
+	}
+	c.modelGoneMu.Lock()
+	defer c.modelGoneMu.Unlock()
+	t, ok := c.modelGone[key]
+	if !ok {
+		return false
+	}
+	if time.Since(t) >= modelGoneTTL {
+		delete(c.modelGone, key)
+		return false
+	}
+	return true
+}
+
+func modelGoneKey(realm, model string) string {
+	realm = strings.ToLower(strings.TrimSpace(realm))
+	model = strings.ToLower(strings.TrimSpace(model))
+	for _, p := range []string{"cn:", "global:"} {
+		model = strings.TrimPrefix(model, p)
+	}
+	if realm == "" || model == "" {
+		return ""
+	}
+	return realm + ":" + model
+}
+
 // GenerationModels 最近一次目录解析留存的出图/出视频模型（空 = 尚未探测过该域）。
 // 目录把这些模型从**对话**列表剔掉（客户端拿它发对话会 11102），留存供 /v1/models
 // 与面板以 image_generation / video_generation 标记单列。
@@ -285,6 +357,9 @@ func (c *Client) GenerationModels(realm string) []ModelInfo {
 	src := c.imageModels[realm]
 	out := make([]ModelInfo, 0, len(src))
 	for _, m := range src {
+		if c.ModelGone(realm, m.ID) {
+			continue
+		}
 		if m.GenerationKind == "video" {
 			// 视频：与图片同一套「只写实测路由」口径（videoRouteRealm/videoDeadModels
 			// 在 videos.go，视频有独立端点 /v1/videos/generations）。

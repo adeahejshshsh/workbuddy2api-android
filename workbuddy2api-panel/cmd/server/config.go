@@ -363,6 +363,10 @@ type Config struct {
 		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// ModelIdleTimeoutSeconds 按模型/档位覆盖流中空闲上限（秒，1..3600）。键写
+		// "模型" 或 "模型|档位"（如 "deepseek-v4.1-flash|high"），可带 realm: 前缀；
+		// 命中优先于 idle_timeout_seconds。用途：慢思考模型给 600s，快思考压到 120s。
+		ModelIdleTimeoutSeconds map[string]int `json:"model_idle_timeout_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
@@ -933,6 +937,7 @@ var numericStringFields = [][2]string{
 	{"upstream", "timeout_seconds"},
 	{"upstream", "header_timeout_seconds"},
 	{"upstream", "idle_timeout_seconds"},
+	{"upstream", "model_idle_timeout_seconds"},
 	// 这两个在 **pool** 段（config.go 的 Pool.IdleWeightPerHour/Max），
 	// 早先挂到 upstream 段的话永远命中不到真实字段 —— 报告 #1。
 	{"pool", "idle_weight_per_hour"},
@@ -1654,6 +1659,17 @@ func (c *Config) normalize() error {
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
+	if len(c.Upstream.ModelIdleTimeoutSeconds) > 0 {
+		clean := make(map[string]int, len(c.Upstream.ModelIdleTimeoutSeconds))
+		for k, v := range c.Upstream.ModelIdleTimeoutSeconds {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" || v <= 0 || v > 3600 {
+				return fmt.Errorf("upstream.model_idle_timeout_seconds[%q]: 须为 1..3600 秒", k)
+			}
+			clean[key] = v
+		}
+		c.Upstream.ModelIdleTimeoutSeconds = clean
+	}
 	// 只有端口（"7863"）→ 补成 ":7863"；只有主机名（"localhost"）→ 明确报错（bug #14）。
 	// 原先一律补冒号会把 "localhost" 变成 ":localhost"，ListenAndServe 报 unknown port，
 	// 错误文本指不到 listen 配置项。
@@ -1755,6 +1771,20 @@ func (c *Config) ModelHeaderTimeoutDurations() map[string]time.Duration {
 	}
 	out := make(map[string]time.Duration, len(c.Upstream.ModelHeaderTimeoutSeconds))
 	for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > 0 {
+			out[k] = time.Duration(v) * time.Second
+		}
+	}
+	return out
+}
+
+// ModelIdleTimeoutDurations 把按模型/档位的空闲秒表转成 duration 表。
+func (c *Config) ModelIdleTimeoutDurations() map[string]time.Duration {
+	if len(c.Upstream.ModelIdleTimeoutSeconds) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(c.Upstream.ModelIdleTimeoutSeconds))
+	for k, v := range c.Upstream.ModelIdleTimeoutSeconds {
 		if v > 0 {
 			out[k] = time.Duration(v) * time.Second
 		}

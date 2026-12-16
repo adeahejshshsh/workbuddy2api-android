@@ -116,6 +116,9 @@ type Error struct {
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
+	// Bare500 无业务码的裸 HTTP 500（body 非 JSON 信封或缺 code/0）：
+	// 网关/会话侧瞬时不可用，不是账号的错——调用方只换号不罚号（hub 5c004c91d）。
+	Bare500 bool
 }
 
 func (e *Error) Error() string {
@@ -433,6 +436,39 @@ func IsModelMissing(status int, body string) bool {
 }
 
 // modelBlockFields 提取顶层或 error 子对象中的业务 code 与消息。
+// HasAnyBusinessCode 报告响应体是否为带非零业务码的 JSON 信封（顶层或嵌套）。
+// 裸 500 的判据只认这个：无信封/无 code/code=0 都算「无业务码」。
+func HasAnyBusinessCode(body string) bool {
+	var root any
+	if err := json.Unmarshal([]byte(body), &root); err != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(value any) bool {
+		switch node := value.(type) {
+		case map[string]any:
+			if code, ok := node["code"]; ok && code != nil {
+				if s := strings.TrimSpace(fmt.Sprint(code)); s != "" && s != "0" {
+					return true
+				}
+			}
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		case []any:
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
 func modelBlockFields(body string) (code, msg string) {
 	var root map[string]any
 	if err := json.Unmarshal([]byte(body), &root); err != nil {
@@ -1070,6 +1106,9 @@ type Client struct {
 	ModelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
+	// ModelIdleTimeout 按模型/档位覆盖 IdleTimeout：键为裸模型名（小写）或
+	// "model|effort"。只在启动时注入；命中优先于 IdleTimeout。
+	ModelIdleTimeout map[string]time.Duration
 
 	// DumpRequestMax 落盘文件里出站请求体片段的上限（字节）；0 = 默认 256 KB。
 	// 见 dump.go。
@@ -1118,6 +1157,11 @@ type Client struct {
 	// 内存态、重启清零：它是「最近实扣观测」，不是账单。
 	imageChargeMu sync.Mutex
 	imageCharges  map[string]ImageChargeAgg
+
+	// modelGoneMu/modelGone 实测「本域无此路由」的模型（14401/11102，见 MarkModelGone）：
+	// TTL 内不再从模型列表/媒体单列露出。内存态，重启清零。
+	modelGoneMu sync.Mutex
+	modelGone   map[string]time.Time
 
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
@@ -1282,6 +1326,35 @@ func (c *Client) HeaderTimeoutFor(model string) time.Duration {
 		return c.HeaderTimeout
 	}
 	return 300 * time.Second
+}
+
+// SetModelIdleTimeouts 注入按模型/档位的空闲超时表（键可带 realm: 前缀）。
+// 只保留正值；空表 = 全部回落 IdleTimeout。
+func (c *Client) SetModelIdleTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelIdleTimeout = out
+}
+
+// IdleTimeoutFor 该模型/档位的流中空闲上限：model|effort > model > IdleTimeout。
+// 恒返回 c.IdleTimeout（<=0 = 关闭空闲监控，语义不变）。
+func (c *Client) IdleTimeoutFor(model, effort string) time.Duration {
+	if len(c.ModelIdleTimeout) > 0 {
+		key := normalizeModelKey(model)
+		if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
+			if d, ok := c.ModelIdleTimeout[key+"|"+e]; ok && d > 0 {
+				return d
+			}
+		}
+		if d, ok := c.ModelIdleTimeout[key]; ok && d > 0 {
+			return d
+		}
+	}
+	return c.IdleTimeout
 }
 
 // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。
@@ -1510,10 +1583,17 @@ func (c *Client) doJSONRaw(req *http.Request) (env apiEnvelope, raw []byte, err 
 		// 而 doJSON（refresh/checkin/balance/travel/report）此前不解析 —— 走这条路的
 		// 429 丢了上游明示的等待时长，冷却只能靠默认基数猜。
 		ra, _ := ParseRetryAfter(resp.Header)
+		msg := truncate(string(raw), 200)
+		// 刷新 401 的鉴别信息常只在响应头里（WWW-Authenticate）——不带上，
+		// 保活日志只剩一句 「Unauthorized」，分不清网关拦截还是凭证被吊销（hub e41aa0381）。
+		if ch := strings.TrimSpace(resp.Header.Get("WWW-Authenticate")); ch != "" {
+			msg += " (WWW-Authenticate: " + truncate(ch, 160) + ")"
+		}
 		// HTTPStatus 也填（review #26）：业务码分支填了它，HTTP 错误分支此前留 0，
 		// 排障时「真实 HTTP 状态」两类错误口径不一致。
 		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, HTTPStatus: resp.StatusCode,
-			Msg: truncate(string(raw), 200), RetryAfter: ra}
+			Msg: msg, RetryAfter: ra,
+			Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 	}
 	// 200 + 空 body 是**成功**（报告 #6）：/v2/report、appearance/set、
 	// claim-gift、claim-compensation 这些 RPC 成功时可能回空体，
@@ -1925,7 +2005,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, resp.StatusCode, raw, nil
 			}
 			// HTTPStatus 也填（审查 A1-11）：同一类错误两种口径会让排障误判。
-			ue := &Error{Kind: kind, Status: resp.StatusCode, HTTPStatus: resp.StatusCode, Msg: truncate(string(raw), 200)}
+			ue := &Error{Kind: kind, Status: resp.StatusCode, HTTPStatus: resp.StatusCode, Msg: truncate(string(raw), 200),
+				Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 			if d, ok := ParseRetryAfter(resp.Header); ok {
 				ue.RetryAfter = d
 			} else if kind == ErrUpstreamBusy {
@@ -1941,13 +2022,33 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeout, cancel), prepared, a)
+		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, preparedEffort(prepared)), cancel), prepared, a)
 		return body, resp.StatusCode, nil, nil
 	}
 	// 不用 panic 做兜底（bug #11）：HTTP 路径有 net/http recover，但 RunNightChats /
 	// runModelChat 这些后台 goroutine 没有 —— chatPaths 一旦被改成可返回空切片
 	// （例如按 realm 配置化），一次 panic 打死的是整个网关进程。
 	return nil, 0, nil, fmt.Errorf("no chat path for realm %q", a.Realm())
+}
+
+// preparedEffort 从出站请求体读取生效的思考档位（用于按 model|effort 覆盖空闲超时）。
+func preparedEffort(body []byte) string {
+	var obj struct {
+		ReasoningEffort      string `json:"reasoning_effort"`
+		ReasoningEffortCamel string `json:"reasoningEffort"`
+		Reasoning            struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
+	}
+	if json.Unmarshal(body, &obj) != nil {
+		return ""
+	}
+	for _, s := range []string{obj.ReasoningEffort, obj.ReasoningEffortCamel, obj.Reasoning.Effort} {
+		if strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens + 上游模型对象全字段）。
@@ -3017,6 +3118,7 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -3028,6 +3130,9 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,
@@ -3288,6 +3393,7 @@ func (c *Client) UserResourceDetailedWithExpiryCtx(ctx context.Context, a *auth.
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -3299,8 +3405,12 @@ func (c *Client) UserResourceDetailedWithExpiryCtx(ctx context.Context, a *auth.
 	// 此前照样按 remain=0 往下走 —— notifyCredits 会把它当成一次真实观测，
 	// 积分台账里就多出一条「余额归零」的假流水，池里也会把号标成没积分。
 	// 这里明确区分：没有 Accounts 条目 = **没有观测**，返回 0 但**不通知**。
-	hasAccounts := len(resp.Response.Data.Accounts) > 0
+	hasAccounts := false
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
+		hasAccounts = true
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -3355,6 +3465,12 @@ func (c *Client) UserResourceDetailedWithExpiryCtx(ctx context.Context, a *auth.
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（CreditPackages 的逐包结构同构）。
+// isCreditUnit 计量单位是否为积分；资源点包（"point"）同列在 Accounts 里，但是另一套余额。
+func isCreditUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "" || u == "credits" || u == "credit"
+}
+
 type respAccount struct {
 	CapacityRemain      int64
 	CapacityUsed        int64

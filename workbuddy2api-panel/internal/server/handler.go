@@ -1189,6 +1189,9 @@ func (h *Handler) modelList() []map[string]any {
 		if h.modelUnavailable("cn", mi.ID) {
 			continue // 黑名单 / 不在白名单（上游 PR #225、issue #68）
 		}
+		if h.cfg.Upstream.ModelGone("cn", mi.ID) {
+			continue
+		}
 		if h.cfg.Pool.ModelDeniedForAllAccountsInRealm(mi.ID, "cn") {
 			continue
 		}
@@ -1261,6 +1264,9 @@ func (h *Handler) modelList() []map[string]any {
 			// 同上，且按 global 域判定（global 条目只会派给 global 号）。
 			if h.modelUnavailable("global", id) {
 				continue // 黑名单 / 不在白名单（上游 PR #225、issue #68）
+			}
+			if h.cfg.Upstream.ModelGone("global", id) {
+				continue
 			}
 			if h.cfg.Pool.ModelDeniedForAllAccountsInRealm(id, "global") {
 				continue
@@ -3267,6 +3273,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						logfmt.Label(acct.UID, acct.NicknameValue()), logName,
 						time.Since(attemptStarted).Round(time.Millisecond), stats.Frames(), sErr)
 				}
+			case abnormalFinishReason(stats.FinishReason()):
+				// An explicit terminal abort is not a normal end or an SSE error frame.
+				// hub 423c771ce：error / network_error 同样是「没跑完」，落到 default
+				// 会被记成 success。Preserve the committed HTTP 200 and forwarded SSE;
+				// only classify the log.
+				st.finishReason = stats.FinishReason()
+				if r.Context().Err() != nil {
+					st.outcome = reqlog.OutcomeInterrupted
+				} else {
+					st.outcome = reqlog.OutcomeStreamError
+				}
 			case stats.SawToolCalls() && !usageSeen && usageRequested(body):
 				// 末帧 usage 缺失 + 见过工具调用分片 = 上游把流剪在 usage 之前结束，客户端
 				// 拿到的参数可能半截（客户端侧报「action arrived cut off partway through」
@@ -4501,6 +4518,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
 	case upstream.ErrServer:
 		// 5xx 上游故障：Classify 已把 ≥500 判为 ErrServer，在此喂熔断计数（不再手写 status>=500）。
+		// 例外：无业务码的裸 HTTP 500（Bare500）不罚号，只换号（hub 5c004c91d）。
+		if uerr != nil && uerr.Bare500 {
+			log.Printf("WARN: [server] acct=%s: 裸 HTTP 500 无业务码，不罚号（换号继续）", logfmt.Label(uid, ""))
+			return
+		}
 		h.cfg.Pool.NoteError(uid)
 	case upstream.ErrContentBlocked:
 		// 内容策略拦截（误报）：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
@@ -5034,6 +5056,16 @@ func isTransientModelBlock(reason string) bool {
 		if strings.Contains(r, m) {
 			return true
 		}
+	}
+	return false
+}
+
+// abnormalFinishReason 上游流式结束给出的「没跑完」标记（hub 423c771ce）：
+// abort/aborted 之外，error / network_error 也不能落进 default 被记成 success。
+func abnormalFinishReason(s string) bool {
+	switch strings.TrimSpace(strings.ToLower(s)) {
+	case "error", "abort", "aborted", "network_error":
+		return true
 	}
 	return false
 }

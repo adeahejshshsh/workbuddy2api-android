@@ -323,6 +323,8 @@ func main() {
 	}
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+	// 按模型/档位覆盖空闲上限（键 "model" 或 "model|effort"）。
+	up.SetModelIdleTimeouts(cfg.ModelIdleTimeoutDurations())
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
 	// 把实际生效值打出来：这一行是 11128 排障的第一现场。关掉脱敏 =
 	// DSH 系客户端的 system 指纹逐字出站 = 每个请求都 400 11128，

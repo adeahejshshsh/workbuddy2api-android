@@ -87,6 +87,8 @@ type chatStat struct {
 	// budget 日预算/突发积分/缓存率闸的记账点（见 done）；nil = 不记账。
 	budget *dailyBudget
 
+	finishReason string
+
 	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
 	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
 	convKey    string
@@ -765,6 +767,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.ConversationKey = logfmt.Truncate(s.convKey, maxConversationKeyLen)
 		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
+		e.FinishReason = s.finishReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens

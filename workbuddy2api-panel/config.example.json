@@ -64,6 +64,9 @@
     "timeout_seconds": 120,
     "header_timeout_seconds": 120,
     "idle_timeout_seconds": 300,
+    "model_idle_timeout_seconds": {
+      "deepseek-v4.1-flash|high": 600
+    },
     "user_agent": "",
     "client_version": "",
     "cli_version": "",
