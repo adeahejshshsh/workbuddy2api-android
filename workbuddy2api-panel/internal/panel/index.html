@@ -224,6 +224,12 @@ input[type=checkbox] { width: auto; accent-color: var(--accent); }
 .acc.md .mark { display: none; }
 /* 操作列用 width:1px + nowrap 的经典技巧：列宽恰为内容宽，其余列按内容自适应 */
 .acc .c-acts { width: 1px; white-space: nowrap; }
+/* 账号池多选列与选择条：只限账号池这张表——table.acc 还被模型规则 / 模型限制 / 代理表复用。
+   .sel-bar 平时带 hidden，而 display:flex 会盖掉 UA 的 display:none，所以显式再关一次。 */
+#view-accounts .acc .sel { width: 30px; min-width: 30px; padding: 0 0 0 12px; text-align: center; }
+#view-accounts .acc tbody tr.sel-on { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+#view-accounts .sel-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px 0; }
+#view-accounts .sel-bar[hidden] { display: none; }
 /* 「消耗/到账」两行单元格（fmtFlowCell 的 td.num.fl：上行今日、下行本月）。
    对齐上游：两行必须 display:block 才会真的分行，副行降到 11.5px 灰字 ——
    缺这两条时两行并成一行、且按表格的 13px 继承，扫读时主次不分。 */
@@ -1141,7 +1147,7 @@ body.veil-open { overflow: hidden; }
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
       <button class="xs" id="btnAccStateCsv" title="导出当前筛选视图的账号状态清单（CSV，不含任何 token）">导出状态清单</button>
-      <button class="icon ghost" id="btnTheme" title="切换明暗（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
+      <button class="icon ghost" id="btnTheme" title="当前：跟随系统，点击切换（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
       <button id="btnRefresh">刷新</button>
@@ -1186,10 +1192,20 @@ body.veil-open { overflow: hidden; }
           <button class="xs" id="btnActivityAll">活跃上报</button>
           <button class="xs" id="btnKeepaliveAll">全部保活</button>
         </header>
+        <!-- 多选批量：只在勾选了账号时出现。作用域是勾选集合（跨筛选保留），
+             与「组内批量」（按当前分组）不是一回事，文案各自写明。 -->
+        <div id="accSelBar" class="sel-bar" hidden>
+          <span id="accSelCnt" class="note">已选 0 个</span>
+          <button class="xs" type="button" data-sact="pause" title="把勾选的账号移出选号候选；签到 / 保活 / 余额刷新照常">暂停选号</button>
+          <button class="xs" type="button" data-sact="resume" title="把勾选的账号放回选号候选">恢复选号</button>
+          <button class="xs" type="button" data-sact="keep" title="把整池里其余账号全部暂停，只留勾选的号参与选号（会二次确认）">只留已选，其余暂停</button>
+          <button class="xs ghost" type="button" data-sact="clear">取消选择</button>
+        </div>
         <div class="tbl-wrap">
         <table class="acc" id="accTable">
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
+            <th class="sel"><input type="checkbox" id="accSelAll" aria-label="全选当前视图"></th>
             <th>账号</th><th>状态</th><th>积分</th>
             <th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
           </tr></thead>

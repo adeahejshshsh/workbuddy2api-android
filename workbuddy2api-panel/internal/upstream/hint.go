@@ -74,10 +74,9 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
 	case ErrHardCredit:
-		// 不能说「等签到恢复」：国际版账号**没有签到活动**（本网关日志：国际版签到
-		// 活动未开启，跳过），积分只能靠充值/订阅恢复。旧文案对 global 号的持有者
-		// 是一个永远不会兑现的承诺（issue #191 的延伸）。
-		return "account credits exhausted at upstream; CN accounts recover via the next daily check-in, global accounts need a top-up"
+		// 国际版签到活动 2026-12-16 起已开放（每日 25 积分），两域都能靠下一次签到
+		// 回血；其余缺口才靠充值/订阅（旧文案说 global 无签到活动，已过期）。
+		return "account credits exhausted at upstream; recover via the next daily check-in (when its reward is active) or top up"
 	case ErrUpstreamBusy:
 		// 11134 供应商过载：同属容量信号，但不是排队——换个模型是有效出路，说「队列满」
 		// 会把人引去查排队。
