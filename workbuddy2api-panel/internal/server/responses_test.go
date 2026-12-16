@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1329,5 +1330,166 @@ func TestResponsesEndpointRecordedInRequestLog(t *testing.T) {
 	}
 	if e := s.Recent[0]; e.Path != "/v1/responses" || e.Model != "glm-5.2" || !e.OK {
 		t.Fatalf("event = %+v", e)
+	}
+}
+func TestResponsesStoreChainReplay(t *testing.T) {
+	s := newResponsesStore()
+	userMsg := func(text string) []any {
+		return normalizeInputItems([]any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": text}},
+		}})
+	}
+	s.begin(&storedResponse{id: "resp_a", model: "m", input: userMsg("ls")})
+	s.complete("resp_a", map[string]any{
+		"id":     "resp_a",
+		"output": []any{map[string]any{"type": "message", "role": "assistant"}},
+	}, "completed")
+	s.begin(&storedResponse{id: "resp_b", prevID: "resp_a", model: "m", input: userMsg("next")})
+
+	hist, size, ok := s.history("resp_b")
+	if !ok || len(hist) != 3 || size <= 0 {
+		t.Fatalf("history ok=%v len=%d size=%d，want 上一轮 input/output + 本轮 input", ok, len(hist), size)
+	}
+
+	h := &Handler{respStore: s}
+	st := &responsesState{id: "resp_c", prevID: "resp_b", model: "m", input: userMsg("third")}
+	out, err := h.expandPreviousResponse(st, []byte(`{"model":"m","input":"third","previous_response_id":"resp_b"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obj["previous_response_id"]; ok {
+		t.Fatal("展开后必须删掉 previous_response_id")
+	}
+	if items, _ := obj["input"].([]any); len(items) != 4 {
+		t.Fatalf("input len=%d，want 3 条历史 + 本轮", len(items))
+	}
+
+	// 链断了必须明确报错，不能静默少一轮历史。
+	st2 := &responsesState{id: "resp_d", prevID: "resp_gone", input: userMsg("x")}
+	if _, err := h.expandPreviousResponse(st2, []byte(`{"input":"x","previous_response_id":"resp_gone"}`)); !errors.Is(err, errResponsesPreviousGone) {
+		t.Fatalf("err=%v，want errResponsesPreviousGone", err)
+	}
+}
+
+func TestResponsesStoreCancelSemantics(t *testing.T) {
+	s := newResponsesStore()
+	fired := 0
+	s.begin(&storedResponse{id: "resp_x", model: "m", cancel: func() { fired++ }})
+	resp, status, ok, cancelled := s.cancel("resp_x")
+	if !ok || !cancelled || status != "cancelled" || fired != 1 {
+		t.Fatalf("cancel ok=%v cancelled=%v status=%q fired=%d", ok, cancelled, status, fired)
+	}
+	if got := asString(resp["status"]); got != "cancelled" {
+		t.Fatalf("返回对象 status=%q，want cancelled", got)
+	}
+	// 终态后再取消：不再回调，仍报 cancelled（幂等）。
+	if _, _, ok, cancelled = s.cancel("resp_x"); !ok || !cancelled || fired != 1 {
+		t.Fatalf("重复 cancel ok=%v cancelled=%v fired=%d", ok, cancelled, fired)
+	}
+
+	// 已完成的历史不能被 cancel 改写成 cancelled。
+	s.begin(&storedResponse{id: "resp_y"})
+	s.complete("resp_y", map[string]any{"id": "resp_y", "status": "completed", "output": []any{}}, "completed")
+	if _, status, ok, cancelled = s.cancel("resp_y"); !ok || cancelled || status != "completed" {
+		t.Fatalf("终态 cancel ok=%v cancelled=%v status=%q", ok, cancelled, status)
+	}
+	if _, _, ok, _ = s.cancel("resp_missing"); ok {
+		t.Fatal("缺失记录必须 ok=false")
+	}
+}
+
+func TestResponsesWriterArchivesOnComplete(t *testing.T) {
+	s := newResponsesStore()
+	st := &responsesState{id: "resp_gw", enabled: true}
+	s.begin(&storedResponse{id: st.id})
+	rr := httptest.NewRecorder()
+	w := &responsesWriter{ResponseWriter: rr, stream: true, meta: &responsesMeta{}, state: st, store: s}
+	if err := w.handleChunk(map[string]any{
+		"id": "chatcmpl-1", "model": "m",
+		"choices": []any{map[string]any{"delta": map[string]any{"content": "hi"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.handleFrame("data: [DONE]"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rr.Body.String(), `"id":"resp_gw"`) {
+		t.Fatalf("回给客户端的 id 必须是网关生成的：%s", rr.Body.String())
+	}
+	raw, ok := s.body("resp_gw")
+	if !ok {
+		t.Fatal("completed 之后 GET 该 id 必须命中")
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj["status"] != "completed" {
+		t.Fatalf("存档=%s", raw)
+	}
+}
+
+func TestResponsesResourceEndpoints(t *testing.T) {
+	h := NewHandler(Config{})
+	h.respStore.begin(&storedResponse{id: "resp_live", model: "m", input: normalizeInputItems([]any{
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "hi"}}},
+	})})
+	h.respStore.complete("resp_live", map[string]any{"id": "resp_live", "object": "response", "status": "completed", "output": []any{}}, "completed")
+
+	do := func(method, path string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(method, path, nil))
+		return rr
+	}
+
+	if rr := do("GET", "/v1/responses/resp_live"); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "resp_live") {
+		t.Fatalf("GET code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr := do("GET", "/v1/responses/resp_nope"); rr.Code != http.StatusNotFound {
+		t.Fatalf("GET 缺失 code=%d，want 404", rr.Code)
+	}
+	// 终态响应不可取消：409 + response_not_cancellable（不能改写成 cancelled）。
+	rr := do("POST", "/v1/responses/resp_live/cancel")
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "response_not_cancellable") {
+		t.Fatalf("cancel 终态 code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = do("GET", "/v1/responses/resp_live/input_items")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("input_items code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var list struct {
+		Object string           `json:"object"`
+		Data   []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil || list.Object != "list" || len(list.Data) != 1 {
+		t.Fatalf("input_items body=%s err=%v", rr.Body.String(), err)
+	}
+	if rr = do("DELETE", "/v1/responses/resp_live"); rr.Code != http.StatusOK {
+		t.Fatalf("DELETE code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = do("GET", "/v1/responses/resp_live"); rr.Code != http.StatusNotFound {
+		t.Fatalf("DELETE 后 GET code=%d，want 404", rr.Code)
+	}
+}
+func TestResponsesBeginRejectsOversizedInput(t *testing.T) {
+	s := newResponsesStore()
+	huge := strings.Repeat("x", responsesStoredMaxBytes+1024)
+	if ok := s.begin(&storedResponse{id: "resp_big", model: "m",
+		input: normalizeInputItems([]any{map[string]any{"type": "message", "role": "user", "content": huge}})}); ok {
+		t.Fatal("超过单条上限的 input 不该登记")
+	}
+	if _, _, ok := s.history("resp_big"); ok {
+		t.Fatal("未登记的 id 不该查得到历史")
+	}
+	// 正常尺寸仍然登记（否则这条测试只是把 begin 关掉了也算过）。
+	if ok := s.begin(&storedResponse{id: "resp_small", model: "m", input: normalizeInputItems([]any{
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "hi"}}},
+	})}); !ok {
+		t.Fatal("正常尺寸应登记成功")
+	}
+	if _, _, ok := s.history("resp_small"); !ok {
+		t.Fatal("已登记的 id 应查得到历史")
 	}
 }

@@ -1,5 +1,8 @@
 // responses.go Codex Responses 入站适配：POST /v1/responses ↔ 现有 chatCompletions。
-// ponytail: 不存 previous_response_id / store；Codex 每轮带全量 input。
+// 有状态一条线（store / previous_response_id / GET,DELETE /v1/responses/{id} /
+// cancel / input_items）的语义见本文件 responses_store 段落：只有显式 store=true
+// （或带 previous_response_id 续链）才落库，进程内 TTL 表，重启即丢、不跨副本。
+// 默认 Codex「每轮带全量 input」形态不落库，行为与以前一致。
 // 事件语义对齐 relaykit（new-api 拆出的协议转换模块，AGPL 仅作行为参考，未拷代码）：
 // 推理走 reasoning_summary_* 事件族、截断如实报 response.incomplete、每事件带 sequence_number。
 package server
@@ -7,14 +10,19 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -42,6 +50,21 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	// store / previous_response_id 在转 Chat 之前处理：链式请求要把历史展开进 input，
+	// 否则 responsesToChat 会把 previous_response_id 丢掉，模型只看到最后一轮。
+	st, serr := parseResponsesState(body)
+	if serr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", serr.Error())
+		return
+	}
+	if st.prevID != "" {
+		expanded, xerr := h.expandPreviousResponse(st, body)
+		if xerr != nil {
+			writeResponsesStateError(w, xerr)
+			return
+		}
+		body = expanded
+	}
 	chat, meta, srv, err := responsesToChat(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -53,13 +76,32 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(chat, &peek)
-	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta}
+	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore}
 	defer rw.finish()
+	ctx := r.Context()
+	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
+	// 任何上游 id），回程成品在 emitCompleted / flushJSON 里补齐。
+	if st.enabled {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		h.respStore.begin(&storedResponse{
+			id:     st.id,
+			prevID: st.prevID,
+			model:  st.model,
+			input:  st.input,
+			cancel: cancel,
+		}) // 返回值忽略：超限时 begin 自己打 WARN，本轮照常跑
+	}
 	// 声明了托管 image_generation 的请求，探测 + 出图（真扣积分）都发生在 chatCompletions
 	// 的积分闸之前：闸要提前到这里，否则到顶后仍会白出一张图，对话那一步才被拒、图丢了。
-	ctx := r.Context()
 	if meta.imageTool {
 		if !h.admitBudget(rw, r) {
+			// 已经 begin 过的在途档案要清掉：被拒的请求不会再有 complete，
+			// 留着它只会占满 TTL 和 GET（cancel 端点还能看到一个永不结束的 id）。
+			if st.enabled {
+				h.respStore.discard(st.id)
+			}
 			return
 		}
 		// 已经放行：出图会把累计推高，对话一步不能再按新累计把整个请求拒掉（见 budgetAdmittedKey）。
@@ -1249,12 +1291,52 @@ type responsesWriter struct {
 	x       streamState
 	meta    *responsesMeta
 	aborted bool // 客户端已走：finish 什么都不写（否则流式会补一条 200 + response.failed，被记成成功）
+	// state / store 有状态请求的解析结果与档案表；state 为 nil 或 enabled=false 时
+	// 所有存档动作都是 no-op，行为与旧版一致。
+	state *responsesState
+	store *responsesStore
+}
+
+// archiving 本请求是否需要落库（显式 store=true 或带 previous_response_id 续链）。
+func (w *responsesWriter) archiving() bool {
+	return w.store != nil && w.state != nil && w.state.enabled
+}
+
+// responseID 回给客户端的 id：有状态请求一律用网关自己生成的那个（cancel 要在首个
+// chunk 前就有 id，上游 id 跨账号轮转时还可能重复）。
+func (w *responsesWriter) responseID() string {
+	if w.state != nil && w.state.id != "" {
+		return w.state.id
+	}
+	return respID(w.x.id)
+}
+
+// cancelled 档案是否已被 cancel 抢先置为终态：是的话回程不再发 completed/failed。
+func (w *responsesWriter) cancelled() bool {
+	return w.archiving() && w.store.isCancelled(w.state.id)
+}
+
+// archive 成品对象落库；取消先手赢的判定在 store.complete 里。
+func (w *responsesWriter) archive(resp map[string]any, status string) {
+	if !w.archiving() {
+		return
+	}
+	w.store.complete(w.state.id, resp, status)
+}
+
+// discardRecord 请求异常结束（客户端断开 / 上游错误）时清掉在途档案，别让一个永远
+// in_progress 的记录占着 TTL 和 GET。
+func (w *responsesWriter) discardRecord() {
+	if w.archiving() {
+		w.store.discard(w.state.id)
+	}
 }
 
 // abort 客户端已断开时收尾：把状态码直接交给底层写入器（请求统计据此记 499），之后不再写任何内容。
 func (w *responsesWriter) abort(code int) {
 	w.aborted, w.status = true, code
 	w.ResponseWriter.WriteHeader(code)
+	w.discardRecord()
 }
 
 type streamState struct {
@@ -1332,6 +1414,11 @@ func (w *responsesWriter) finish() {
 	if w.aborted {
 		return
 	}
+	// 已被 cancel 抢先置为终态：回程到此为止，不再补 completed/failed（cancel 端点已经
+	// 把 status=cancelled 的对象交给了调用方，这里再写一条会让同一条响应有两个终态）。
+	if w.cancelled() {
+		return
+	}
 	if w.stream {
 		if strings.Contains(w.Header().Get("Content-Type"), "event-stream") || w.hdrSent {
 			if w.x.created && !w.x.completed && !w.x.failed {
@@ -1371,21 +1458,38 @@ func (w *responsesWriter) flushJSON() {
 	if json.Unmarshal(w.body, &obj) != nil {
 		w.ResponseWriter.WriteHeader(status)
 		_, _ = w.ResponseWriter.Write(w.body)
+		w.discardRecord()
 		return
 	}
 	if _, hasErr := obj["error"]; hasErr {
 		w.ResponseWriter.WriteHeader(status)
 		_, _ = w.ResponseWriter.Write(w.body)
+		w.discardRecord()
 		return
 	}
-	raw, err := json.Marshal(chatCompletionToResponse(obj, w.meta))
+	resp := chatCompletionToResponse(obj, w.meta)
+	// 有状态请求的 id 用网关生成的那个（与流式侧 response.created 同一个 id）。
+	if w.state != nil && w.state.id != "" {
+		resp["id"] = w.state.id
+	}
+	raw, err := json.Marshal(resp)
 	if err != nil {
 		w.ResponseWriter.WriteHeader(status)
 		_, _ = w.ResponseWriter.Write(w.body)
+		w.discardRecord()
 		return
 	}
+	w.archive(resp, responseStatusOf(resp))
 	w.ResponseWriter.WriteHeader(status)
 	_, _ = w.ResponseWriter.Write(raw)
+}
+
+// responseStatusOf 取成品对象自己的 status（缺省按 completed：上游正常收尾才会走到这里）。
+func responseStatusOf(resp map[string]any) string {
+	if s := asString(resp["status"]); s != "" {
+		return s
+	}
+	return "completed"
 }
 
 func (w *responsesWriter) emitJSONErrorAsFailed() error {
@@ -1430,6 +1534,11 @@ func (w *responsesWriter) handleChunk(obj map[string]any) error {
 		model, _ := obj["model"].(string)
 		w.x.id = id
 		w.x.model = model
+		// 有状态请求从第一条事件起就用网关 id：客户端可能在上游首个 chunk 之前就调
+		// cancel，那时只有我们自己生成的 id 可用。
+		if w.state != nil && w.state.id != "" {
+			w.x.id = w.state.id
+		}
 		w.x.created = true
 		if v, ok := obj["created"].(float64); ok && v > 0 {
 			w.x.createdAt = int64(v)
@@ -1438,7 +1547,7 @@ func (w *responsesWriter) handleChunk(obj map[string]any) error {
 		}
 		if err := w.emit("response.created", map[string]any{
 			"response": map[string]any{
-				"id":         respID(id),
+				"id":         w.responseID(),
 				"object":     "response",
 				"status":     "in_progress",
 				"created_at": w.x.createdAt,
@@ -1904,6 +2013,10 @@ func (w *responsesWriter) emitCompleted() error {
 	if w.x.completed || w.x.failed {
 		return nil
 	}
+	// 已被 cancel 抢先置为终态：不再补一条 completed（同一条响应两个终态）。
+	if w.cancelled() {
+		return nil
+	}
 	w.x.completed = true
 	typ, status := "response.completed", "completed"
 	if w.x.status == "incomplete" {
@@ -1918,7 +2031,7 @@ func (w *responsesWriter) emitCompleted() error {
 		output = []any{}
 	}
 	resp := map[string]any{
-		"id":         respID(w.x.id),
+		"id":         w.responseID(),
 		"object":     "response",
 		"status":     status,
 		"created_at": w.x.createdAt,
@@ -1931,6 +2044,8 @@ func (w *responsesWriter) emitCompleted() error {
 	if w.x.usage != nil {
 		resp["usage"] = convertUsage(w.x.usage)
 	}
+	// 成品先落库再发事件：客户端收到 completed 后立刻 GET 该 id 时档案必须已就位。
+	w.archive(resp, status)
 	return w.emit(typ, map[string]any{"response": resp})
 }
 
@@ -1942,9 +2057,11 @@ func (w *responsesWriter) emitFailed(errObj any) error {
 	if errObj == nil {
 		errObj = map[string]any{"message": "upstream error", "type": "api_error"}
 	}
+	// 失败不落库（只有成品存档才有 GET 价值），顺手清掉在途档案，别让 404 的地方堵着。
+	w.discardRecord()
 	return w.emit("response.failed", map[string]any{
 		"response": map[string]any{
-			"id":     respID(w.x.id),
+			"id":     w.responseID(),
 			"object": "response",
 			"status": "failed",
 			"error":  errObj,
@@ -1998,4 +2115,594 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 	}
 	w.Flush()
 	return nil
+}
+
+// ─────────────────────── Responses 有状态：存储与请求态解析 ───────────────────────
+//
+// store=true / previous_response_id / GET,DELETE /v1/responses/{id} / cancel /
+// input_items 的数据面。进程内 TTL 表，与 videoLedger 同口径（重启即丢、不跨副本）。
+// 不做 Redis：历史只对同一客户端的下一轮请求有用，把整段对话常驻 Redis 要另加
+// 序列化与体积上限；多副本部署时这里会 miss，按 404 明确报出来，不静默少一轮历史。
+//
+// 行为决定（别当 bug 改回去）：
+//  1. store 只有显式 true 才落库（OpenAI 默认 true）。本网关不是托管存储，给所有
+//     流量常驻一份完整对话会按会话数吃内存。store:false 或未带 store 的 GET 一律 404。
+//  2. 带了 previous_response_id 的请求即使 store:false 也落库，否则这条链下一轮必断。
+//  3. /v1/responses 回给客户端的 id 是网关自己生成的 resp_<24 hex>。统一生成有两个硬
+//     需求：cancel 要在上游第一个 chunk 到达前就有 id；上游 id 跨账号轮转时可能重复。
+//  4. cancel 只取消在途响应（status=in_progress）；终态记录回 409
+//     response_not_cancellable，不把真实完成的历史改写成 cancelled。
+//  5. /v1/responses 是同步转发，store=true 的成品在回程（response.completed /
+//     非流式 JSON）时写入；在此之前 GET 该 id 返回 404。
+
+const (
+	// responsesStoreTTL 存档寿命。OpenAI 是「约 30 天」，本仓按 24h 保活：agent 会话
+	// 重放用不到更久，短 TTL 也限制泄漏面。
+	responsesStoreTTL = 24 * time.Hour
+	// responsesStoreMaxEntries / responsesStoreMaxBytes 进程内档案上限（双闸：条目数
+	// + 总字节），防止长跑 agent 的会话把内存顶穿。
+	responsesStoreMaxEntries = 512
+	responsesStoreMaxBytes   = 64 << 20
+	// responsesStoredMaxBytes 单条档案上限：input+response 超过就不落库（打 WARN）。
+	// 落一条几十 MB 的对话没有意义，GET 也只会把网关的内存再放大一份。
+	responsesStoredMaxBytes = 4 << 20
+	// responsesReplayMaxBytes 展开 previous_response_id 时「历史+本轮」的上限，超过回
+	// 413 payload_too_large（与仓库其余 413 同一错误码）。
+	responsesReplayMaxBytes = 8 << 20
+	// responsesChainMaxDepth previous_response_id 链最大回溯深度（防环、防超长链）。
+	responsesChainMaxDepth = 64
+	// responsesInputItemsDefault/Max input_items 分页缺省与上限。
+	responsesInputItemsDefault = 20
+	responsesInputItemsMax     = 100
+)
+
+// responsesState 请求阶段解析出的有状态语义。
+//   - id：网关自己生成的 response id（cancel 需要在首个 chunk 前就有 id）。
+//   - input：本轮 input 的 delta（不含 previous），落库后下一轮按链回放。
+type responsesState struct {
+	id      string
+	prevID  string
+	model   string
+	enabled bool
+	input   []any
+}
+
+// storedResponse 一条 Responses 档案。response 是回给客户端的成品对象（GET 原样
+// 返回）；input 是本轮入站 input 的 delta，链式回放按 prevID 串起来。
+type storedResponse struct {
+	id       string
+	prevID   string
+	model    string
+	input    []any
+	response map[string]any
+	status   string
+	cancel   func()
+	expires  time.Time
+	size     int
+}
+
+type responsesStore struct {
+	mu         sync.Mutex
+	byID       map[string]*storedResponse
+	bytes      int
+	maxEntries int
+	maxBytes   int
+	now        func() time.Time
+}
+
+func newResponsesStore() *responsesStore {
+	return &responsesStore{
+		byID:       map[string]*storedResponse{},
+		maxEntries: responsesStoreMaxEntries,
+		maxBytes:   responsesStoreMaxBytes,
+		now:        time.Now,
+	}
+}
+
+// newResponseToken 24 位 hex；crypto/rand 失败时退回纳秒 base36（宁可 id 可预测，
+// 也不能让请求因为随机源故障失败）。
+func newResponseToken() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func newResponsesID() string { return "resp_" + newResponseToken() }
+
+func jsonSize(v any) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
+}
+
+// parseResponsesState 在转 Chat 之前解析 store / previous_response_id / input。
+// 这两个键在 responsesToChat 里仍被丢掉（上游 Chat 不认识），历史在
+// expandPreviousResponse 里展开。
+func parseResponsesState(body []byte) (*responsesState, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, err
+	}
+	st := &responsesState{id: newResponsesID(), model: asString(obj["model"])}
+	st.prevID = strings.TrimSpace(asString(obj["previous_response_id"]))
+	storeOn, storeSet := obj["store"].(bool)
+	// 只有显式 store=true（或链式续写）才落库，见文件头的行为决定。
+	st.enabled = (storeSet && storeOn) || st.prevID != ""
+	cur, err := responsesInputDelta(obj["input"])
+	if err != nil {
+		return nil, err
+	}
+	st.input = cur
+	return st, nil
+}
+
+var (
+	errResponsesInputRequired  = errors.New("input is required when previous_response_id is set")
+	errResponsesReplayTooLarge = errors.New("previous response history exceeds the replay limit")
+	errResponsesPreviousGone   = errors.New("previous response not found or expired")
+)
+
+// responsesInputDelta 把 Responses 的 input（string 或 item 数组）规整成 item 数组，
+// 并给缺 id 的入站项补稳定 id（GET /input_items 的 first_id/last_id 要用）。
+func responsesInputDelta(in any) ([]any, error) {
+	switch v := in.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil, nil
+		}
+		return normalizeInputItems([]any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": v}},
+		}}), nil
+	case []any:
+		return normalizeInputItems(v), nil
+	default:
+		return nil, errors.New("input must be a string or an array")
+	}
+}
+
+// normalizeInputItems 深拷一份并补 id：不修改调用方对象，避免给实际发给上游的
+// body 引入调用方没声明的字段语义（convertInputItems 只读 type/role/content 等）。
+func normalizeInputItems(items []any) []any {
+	out := make([]any, 0, len(items))
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		cp := make(map[string]any, len(item)+1)
+		for k, v := range item {
+			cp[k] = v
+		}
+		if asString(cp["id"]) == "" {
+			cp["id"] = inputItemID(asString(cp["type"]), asString(cp["role"]))
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// inputItemID 按 item 类型给稳定前缀；Responses 客户端把它当不透明串。
+func inputItemID(typ, role string) string {
+	prefix := "item_"
+	switch typ {
+	case "message", "":
+		prefix = "msg_"
+	case "function_call":
+		prefix = "fc_"
+	case "function_call_output":
+		prefix = "fco_"
+	case "custom_tool_call":
+		prefix = "ctc_"
+	case "custom_tool_call_output":
+		prefix = "ctco_"
+	case "reasoning":
+		prefix = "rs_"
+	}
+	return prefix + newResponseToken()
+}
+
+// expandPreviousResponse 把 previous_response_id 指向的存档展开到本轮 input 前面：
+// input = 历史（各轮 input/output）+ 本轮 input。展开后删除 previous_response_id，
+// 剩下的转换仍走 responsesToChat（它本来就会丢掉这个键）。
+func (h *Handler) expandPreviousResponse(st *responsesState, body []byte) ([]byte, error) {
+	hist, size, ok := h.respStore.history(st.prevID)
+	if !ok {
+		// 不回放比回放空历史好：静默默认「没有前文」会让模型答非所问，客户端也看不出来。
+		// 但要把可能的成因写进文案——过 24h TTL、单条超限没落库、多副本没命中同一个进程。
+		return nil, fmt.Errorf("%w: %s（历史可能已过 24h TTL、超过单条 %dMB 未落库，或不在同一副本；请重发完整 input）",
+			errResponsesPreviousGone, st.prevID, responsesStoredMaxBytes>>20)
+	}
+	if len(st.input) == 0 {
+		return nil, errResponsesInputRequired
+	}
+	if size+jsonSize(st.input) > responsesReplayMaxBytes {
+		return nil, errResponsesReplayTooLarge
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, err
+	}
+	obj["input"] = append(append([]any{}, hist...), st.input...)
+	delete(obj, "previous_response_id")
+	return json.Marshal(obj)
+}
+
+// writeResponsesStateError 把请求态解析/回放的错误折成 OpenAI 形状的 HTTP 错误。
+func writeResponsesStateError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errResponsesPreviousGone):
+		writeOpenAIError(w, http.StatusNotFound, "previous_response_not_found", err.Error())
+	case errors.Is(err, errResponsesInputRequired):
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	case errors.Is(err, errResponsesReplayTooLarge):
+		// code 与全局 readBody 的 413 同口径（同一事实两种写法会让按 payload_too_large
+		// 判定的客户端漏掉这一种）。
+		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+			"previous response history exceeds the replay limit")
+	default:
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	}
+}
+
+// begin 登记在途响应。cancel 在首个 chunk 到达前就能生效。
+// 返回 false = 单条 input 已超过 responsesStoredMaxBytes，不登记（本轮照常跑，只是
+// 没有 GET/cancel/回放）。上限在登记时就判：等到 complete 才判，这条会先占着内存和
+// GET 名额，evictLocked 还得为它挤掉别人的档案。
+func (s *responsesStore) begin(rec *storedResponse) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	size := jsonSize(rec.input)
+	if size > responsesStoredMaxBytes {
+		log.Printf("WARN: [responses] 在途档案 %dB 超过单条上限 %dB，不登记（id=%s）→ previous_response_id 会 404",
+			size, responsesStoredMaxBytes, rec.id)
+		return false
+	}
+	if old, ok := s.byID[rec.id]; ok {
+		delete(s.byID, rec.id)
+		s.bytes -= old.size
+	}
+	rec.status = "in_progress"
+	rec.expires = s.now().Add(responsesStoreTTL)
+	rec.size = size
+	s.byID[rec.id] = rec
+	s.bytes += rec.size
+	s.evictLocked()
+	return true
+}
+
+// complete 落成品对象；已被 cancel 抢先置为 cancelled 时保留取消结果（取消先手赢，
+// 不能把用户已经取消的响应事后改写成 completed）。
+func (s *responsesStore) complete(id string, response map[string]any, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	if !ok || rec.status == "cancelled" {
+		return
+	}
+	size := jsonSize(rec.input) + jsonSize(response)
+	if size > responsesStoredMaxBytes {
+		delete(s.byID, id)
+		s.bytes -= rec.size
+		log.Printf("WARN: [responses] 存档 %dB 超过上限 %dB，不落库（id=%s prev=%s）→ 后续 previous_response_id 会 404",
+			size, responsesStoredMaxBytes, id, rec.prevID)
+		return
+	}
+	s.bytes += size - rec.size
+	rec.response, rec.status, rec.size = response, status, size
+	rec.cancel = nil
+	rec.expires = s.now().Add(responsesStoreTTL)
+	s.evictLocked()
+}
+
+// discard 请求异常结束（客户端断开 / 上游错误未成形）时清掉在途档案：不能让一个
+// 永远 in_progress 的记录占着 TTL 和 GET。
+func (s *responsesStore) discard(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	if !ok || rec.status != "in_progress" {
+		return
+	}
+	delete(s.byID, id)
+	s.bytes -= rec.size
+}
+
+func (s *responsesStore) isCancelled(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	return ok && rec.status == "cancelled"
+}
+
+// body 返回成品对象的 JSON；在途/缺失/超限被拒的一律 miss（调用方回 404）。
+func (s *responsesStore) body(id string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	rec, ok := s.byID[id]
+	if !ok || rec.response == nil {
+		return nil, false
+	}
+	raw, err := json.Marshal(rec.response)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func (s *responsesStore) delete(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	if !ok {
+		return false
+	}
+	delete(s.byID, id)
+	s.bytes -= rec.size
+	return true
+}
+
+// cancel 取消在途响应。ok=false = 没有这条档案；cancelled=false = 已是终态，调用方
+// 按 409 拒绝，不把完成的历史改写成取消（与 OpenAI 对终态响应 cancel 的语义一致）。
+func (s *responsesStore) cancel(id string) (response map[string]any, status string, ok, cancelled bool) {
+	s.mu.Lock()
+	rec, ok := s.byID[id]
+	if !ok {
+		s.mu.Unlock()
+		return nil, "", false, false
+	}
+	status = rec.status
+	if status != "in_progress" {
+		response = rec.response
+		s.mu.Unlock()
+		return response, status, true, status == "cancelled"
+	}
+	fn := rec.cancel
+	rec.status = "cancelled"
+	rec.cancel = nil
+	if rec.response == nil {
+		rec.response = map[string]any{
+			"id":     id,
+			"object": "response",
+			"status": "cancelled",
+		}
+		if rec.model != "" {
+			rec.response["model"] = rec.model
+		}
+	} else {
+		rec.response["status"] = "cancelled"
+	}
+	markItemsCancelled(rec.response)
+	response = rec.response
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return response, "cancelled", true, true
+}
+
+// markItemsCancelled 只把未结束的 item 标 cancelled；已完成的 item 保留自己的状态，
+// 档案仍能说明上游实际产出了什么。
+func markItemsCancelled(response map[string]any) {
+	if response == nil {
+		return
+	}
+	items, _ := response["output"].([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if item == nil {
+			continue
+		}
+		switch asString(item["status"]) {
+		case "", "in_progress", "queued":
+			item["status"] = "cancelled"
+		}
+	}
+}
+
+// chainLocked 从 id 往回走到根（最新→最老）。任一环缺失、成环或超过深度上限都算
+// miss：回放少一轮就是「模型只看到最后一轮」的错答，不能默许。
+func (s *responsesStore) chainLocked(id string) ([]*storedResponse, bool) {
+	var chain []*storedResponse
+	seen := map[string]bool{}
+	for cur := strings.TrimSpace(id); cur != ""; {
+		if seen[cur] || len(chain) >= responsesChainMaxDepth {
+			return nil, false
+		}
+		seen[cur] = true
+		rec, ok := s.byID[cur]
+		if !ok {
+			return nil, false
+		}
+		chain = append(chain, rec)
+		cur = rec.prevID
+	}
+	if len(chain) == 0 {
+		return nil, false
+	}
+	return chain, true
+}
+
+// history 返回「最早一轮 input/output → 最新一轮 input/output」的扁平项列表，
+// 以及这些档案的字节数（回放体积上限用）。
+func (s *responsesStore) history(id string) ([]any, int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	chain, ok := s.chainLocked(id)
+	if !ok {
+		return nil, 0, false
+	}
+	items, size := []any{}, 0
+	for i := len(chain) - 1; i >= 0; i-- {
+		rec := chain[i]
+		items = append(items, rec.input...)
+		if out, ok := rec.response["output"].([]any); ok {
+			items = append(items, out...)
+		}
+		size += rec.size
+	}
+	return items, size, true
+}
+
+// inputItems 该 response 实际看到的 input（沿链展开，只含各轮 input 不含 output），
+// 供 GET /v1/responses/{id}/input_items 分页返回。
+func (s *responsesStore) inputItems(id string) ([]any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	chain, ok := s.chainLocked(id)
+	if !ok {
+		return nil, false
+	}
+	items := []any{}
+	for i := len(chain) - 1; i >= 0; i-- {
+		items = append(items, chain[i].input...)
+	}
+	return items, true
+}
+
+// gcLocked 清掉过期档案（惰性：读路径顺带做，没有后台 goroutine）。
+func (s *responsesStore) gcLocked() {
+	now := s.now()
+	for id, rec := range s.byID {
+		if now.After(rec.expires) {
+			delete(s.byID, id)
+			s.bytes -= rec.size
+		}
+	}
+}
+
+// evictLocked 超条目数或总字节时按最早过期优先淘汰（数据面无持久价值，丢了就 404）。
+func (s *responsesStore) evictLocked() {
+	for len(s.byID) > s.maxEntries || s.bytes > s.maxBytes {
+		var oldestID string
+		var oldest time.Time
+		for id, rec := range s.byID {
+			if oldestID == "" || rec.expires.Before(oldest) {
+				oldestID, oldest = id, rec.expires
+			}
+		}
+		if oldestID == "" {
+			return
+		}
+		s.bytes -= s.byID[oldestID].size
+		delete(s.byID, oldestID)
+	}
+}
+
+// ───────────────────────── 子资源端点（GET/DELETE/cancel/items） ─────────────────────────
+
+// responsesGet GET /v1/responses/{response_id}：返回存档成品；在途/过期/未落库一律 404。
+func (h *Handler) responsesGet(w http.ResponseWriter, r *http.Request) {
+	raw, ok := h.respStore.body(r.PathValue("response_id"))
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "response_not_found", "response not found or expired")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// responsesDelete DELETE /v1/responses/{response_id}：删档不删账单（回程已记账）。
+func (h *Handler) responsesDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("response_id")
+	if !h.respStore.delete(id) {
+		writeOpenAIError(w, http.StatusNotFound, "response_not_found", "response not found or expired")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":      id,
+		"object":  "response.deleted",
+		"deleted": true,
+	})
+}
+
+// responsesCancel POST /v1/responses/{response_id}/cancel：只取消在途响应；终态回 409。
+func (h *Handler) responsesCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("response_id")
+	resp, status, ok, cancelled := h.respStore.cancel(id)
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "response_not_found", "response not found or expired")
+		return
+	}
+	if !cancelled {
+		writeOpenAIError(w, http.StatusConflict, "response_not_cancellable",
+			"response "+id+" is already "+status+" and cannot be cancelled")
+		return
+	}
+	if resp == nil {
+		resp = map[string]any{"id": id, "object": "response", "status": "cancelled"}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// responsesInputItems GET /v1/responses/{response_id}/input_items：分页返回该响应看到的
+// input 项（链式请求含上游各轮）。limit 缺省 20、上限 100；after 按 item id 续页。
+func (h *Handler) responsesInputItems(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("response_id")
+	items, ok := h.respStore.inputItems(id)
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "response_not_found", "response not found or expired")
+		return
+	}
+	if r.URL.Query().Get("order") == "desc" {
+		for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+			items[i], items[j] = items[j], items[i]
+		}
+	}
+	limit := responsesInputItemsDefault
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > responsesInputItemsMax {
+		limit = responsesInputItemsMax
+	}
+	start := 0
+	if after := r.URL.Query().Get("after"); after != "" {
+		for i, it := range items {
+			if item, _ := it.(map[string]any); item != nil && asString(item["id"]) == after {
+				start = i + 1
+				break
+			}
+		}
+	}
+	page := items[start:]
+	hasMore := len(page) > limit
+	if hasMore {
+		page = page[:limit]
+	}
+	if page == nil {
+		page = []any{}
+	}
+	first, last := "", ""
+	if len(page) > 0 {
+		first, last = itemIDOf(page[0]), itemIDOf(page[len(page)-1])
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object":   "list",
+		"data":     page,
+		"first_id": first,
+		"last_id":  last,
+		"has_more": hasMore,
+	})
+}
+
+func itemIDOf(v any) string {
+	if m, _ := v.(map[string]any); m != nil {
+		return asString(m["id"])
+	}
+	return ""
 }

@@ -272,6 +272,10 @@ type Handler struct {
 	// threeDLedger / threeDProbe 3D 任务台账与探测状态，语义同视频（见 three_d.go / probe.go）。
 	threeDLedger *threeDTaskStore
 	threeDProbe  taskProber
+	// respStore Responses 有状态档案（store=true / previous_response_id / 子资源
+	// GET,DELETE,cancel,input_items）。进程内 TTL 表，重启即丢、不跨副本，语义见
+	// responses.go 末尾 responses_store 段落。
+	respStore *responsesStore
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
@@ -307,7 +311,8 @@ func NewHandler(cfg Config) *Handler {
 		// 两个探测器各用一套参数，互不抢占额度（见 probe.go / videos_probe.go / three_d_probe.go）。
 		videoProbe:   newTaskProber(videoProbeConfig),
 		threeDLedger: newThreeDTaskStore(),
-		threeDProbe:  newTaskProber(threeDProbeConfig)}
+		threeDProbe:  newTaskProber(threeDProbeConfig),
+		respStore:    newResponsesStore()}
 	// 突发积分闸 / 缓存率闸（review 移植 58262f31）：0 = 关闭。
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -318,6 +323,12 @@ func NewHandler(cfg Config) *Handler {
 	// 本网关不做连接内 previous_response_id 复用，回 426 让它**立刻且粘性**回落 HTTPS
 	// （见 responses.go:responsesWebsocketUnsupported）。
 	h.mux.HandleFunc("GET /v1/responses", h.withAuth(h.responsesWebsocketUnsupported))
+	// Responses 子资源：只有显式 store=true（或带 previous_response_id 续链）的请求
+	// 才有档案，其余一律 404（见 responses.go 的 responses_store 段落）。
+	h.mux.HandleFunc("GET /v1/responses/{response_id}", h.withAuth(h.responsesGet))
+	h.mux.HandleFunc("DELETE /v1/responses/{response_id}", h.withAuth(h.responsesDelete))
+	h.mux.HandleFunc("POST /v1/responses/{response_id}/cancel", h.withAuth(h.responsesCancel))
+	h.mux.HandleFunc("GET /v1/responses/{response_id}/input_items", h.withAuth(h.responsesInputItems))
 	// 图像端点：文生图 / 图生图。上游图像模型不进**对话**列表（选了会 11102），
 	// 模型名按 realm 前缀路由、不走目录校验（见 images.go）。
 	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, false) }))
@@ -834,6 +845,7 @@ const unlimitedCreditsSentinel int64 = 1 << 40
 //   - 企业版不限量以 credits=1<<40、credits_total=-1 透出，既不该进 available（会变天文
 //     数字），也不该进 quota（直接相加会把总额减掉账号个数）；
 //   - credits_total = 0 是「未知（旧 state / 查询失败）」，同样不该进分母。
+//
 // creditsSummary 汇总池内积分（available / snapshot / quota）与按域分桶。
 // 与 /status 的 credits 块同一份口径；realm 为空 = 全部，cn/global = 只统计该域。
 // MCP 预检工具复用同一实现，避免两处求和漂移。
@@ -1698,22 +1710,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	aliasEcho := ""
 	if !routed {
 		if target, ok := h.modelAlias(realm, bareModel); ok && target != "" {
-		// UseNumber + 不转义 HTML（review #2）：改写别名不该顺手改写整份 body 的
-		// 数字精度与转义形态。
-		dec := json.NewDecoder(bytes.NewReader(body))
-		dec.UseNumber()
-		var obj map[string]any
-		if dec.Decode(&obj) == nil {
-			if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
-				obj["model"] = target
-				if nb, merr := marshalNoEscape(obj); merr == nil {
-					body = nb
-					realm, bareModel = resolveModel(target)
-					aliasEcho = peek.Model
-					log.Printf("INFO: [server] model alias applied: %s -> %s", logName, logModel(target))
+			// UseNumber + 不转义 HTML（review #2）：改写别名不该顺手改写整份 body 的
+			// 数字精度与转义形态。
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			var obj map[string]any
+			if dec.Decode(&obj) == nil {
+				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
+					obj["model"] = target
+					if nb, merr := marshalNoEscape(obj); merr == nil {
+						body = nb
+						realm, bareModel = resolveModel(target)
+						aliasEcho = peek.Model
+						log.Printf("INFO: [server] model alias applied: %s -> %s", logName, logModel(target))
+					}
 				}
 			}
-		}
 		}
 	}
 	if h.modelHidden(realm, bareModel) {
