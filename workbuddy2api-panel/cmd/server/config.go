@@ -442,6 +442,16 @@ type Config struct {
 		// 套到用户数据上是静默的数据损坏；实测 user 里的品牌词并不触发 11‑-128。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
 
+		// RedactEnabled 出站 prompt 双向脱敏（issue #378）：messages 里的 API key / 私钥 /
+		// JWT / Bearer / 口令赋值与自定义词换成 {{KIND_xxxxxxxx}} 发给上游，回复（流式与
+		// 非流式）里的占位符再换回原值；原值只在进程内存里，不落盘不进日志。缺省 false，
+		// 面板保存即热生效。
+		RedactEnabled bool `json:"redact_enabled"`
+		// RedactWords 自定义脱敏词（字面量、区分大小写；少于 2 字符的不生效）。
+		RedactWords []string `json:"redact_words"`
+		// RedactAllow 从不脱敏值（整值精确匹配，命中则原样发给上游）。
+		RedactAllow []string `json:"redact_allow"`
+
 		// LoginBindProxy 加号（OAuth 登录）是否绑定号池出口，缺省 true。
 		//
 		// true = 登录请求本身也从号池里挑一条启用节点出网，账号落盘后写成该号的
@@ -1824,8 +1834,20 @@ func (c *Config) normalizePrompt() error {
 // normalizeBrandScope 归一身份类规则作用域：空 → "all"（缺省，旧行为）；
 // 大小写/空白归一；未知取值 fail-fast —— 静默回退会把用户明确写的 "identity"
 // 悄悄变成 "all"（前者是为了不改用户数据，后者会改，语义相反）。
-func (c *Config) normalizeBrandScope() error {
-	switch v := strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)); v {
+func trimRedactList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c *Config) normalizeBrandScope() error {	switch v := strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)); v {
 	case "", "all":
 		c.Features.SanitizeBrandScope = "identity"
 	case "identity":
@@ -1833,6 +1855,9 @@ func (c *Config) normalizeBrandScope() error {
 	default:
 		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer）", c.Features.SanitizeBrandScope)
 	}
+	// 出站脱敏词表归一（issue #378）：去空白、丢空项。
+	c.Features.RedactWords = trimRedactList(c.Features.RedactWords)
+	c.Features.RedactAllow = trimRedactList(c.Features.RedactAllow)
 	// 入站黑名单逐项校验（issue #244）：写错的条目静默跳过等于假安全——运维以为
 	// 封了，实际一条没生效。宁可保存时就 400 点名第几项。
 	for i, entry := range c.Security.IPBlacklist {

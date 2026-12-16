@@ -567,6 +567,8 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		log.Printf("WARN: [upstream] non-stream id=%s model=%s: stream ended without [DONE] or finish_reason, marking finish_reason=length",
 			id, model)
 	}
+	// 出站脱敏的占位符在回复侧换回原值（issue #378）
+	restoreAggregateMessage(message)
 	resp := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -994,6 +996,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// DeferredToolCall 参数修复：只缓存该工具的流式参数，收尾前一次性重建。
 	// 未启用时 Process/Flush 恒等透传（零改写）。
 	toolRepair := NewToolArgRepair(o.toolArgRepair)
+	// 出站脱敏的占位符还原（issue #378）：进程内从未开启过脱敏时 rst 为 nil，零开销
+	var rst *streamRestore
+	rstDraining := false
+	if redactActiveFlag.Load() {
+		rst = newStreamRestore()
+	}
 	synthIdx := 0
 	maxToolIdx := -1
 	toolFinishSent := false
@@ -1132,6 +1140,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 已用过的最大 tool_call index（供标记修复接续编号）。
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	emitChunk := func(obj map[string]any, fallback string) error {
+		if rst != nil && !rstDraining {
+			rst.apply(obj)
+		}
 		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 		stripToolCallNames(obj, toolCallSeen)
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
@@ -1669,6 +1680,17 @@ readLoop:
 	// 顶掉，客户端拿到一条没有 role、没有 finish_reason 的残流。
 	if werr := flushPending(); werr != nil {
 		return werr
+	}
+	// 占位符碎片兜底：流结束时仍没凑成完整占位符的尾巴也要吐出去（绝不吞字节）。
+	// rstDraining 让这些帧不再进还原器（否则未闭合的 "{{" 尾巴会被重新扣住）。
+	if rst != nil {
+		rstDraining = true
+		for _, frame := range rst.drain() {
+			if werr := writeChunk(frame, ""); werr != nil {
+				return werr
+			}
+		}
+		rstDraining = false
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {

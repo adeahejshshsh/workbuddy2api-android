@@ -183,6 +183,9 @@ func prepareBodyOptFull(src []byte, sanitize bool, efforts map[string][]string, 
 	if msgs, ok := obj["messages"].([]any); ok {
 		guardEmptyTextParts(msgs)
 	}
+	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
+	// StreamHint / Aggregate 换回原值）；未开启时零改写。
+	maskOutboundMessages(obj)
 	// 用 marshalNoEscape 而不是 json.Marshal：后者会把 < > & 转成 \u003c 等，
 	// 而 Agent 流量的常态就是 XML 工具标签（<tool_use>）、HTML、&amp;、shell 重定向
 	// （2>&1）—— 出站 body 与客户端原文不再逐字节一致，用 dump_dir 对比时会看到成片
