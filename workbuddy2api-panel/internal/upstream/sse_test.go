@@ -1187,3 +1187,85 @@ func TestStreamWithoutMarkupRepairIsUnchanged(t *testing.T) {
 		t.Fatalf("未声明 tools 时输出被改动\nbase=%s\ngot =%s", base.Body.String(), disabled.Body.String())
 	}
 }
+
+// TestEmptyCompletion 伪流式的「空完成」判据：零正文/零推理/零工具且 finish_reason=stop
+// 才算；finish_reason=length 是截断语义，不归这里管（续写层负责）。
+func TestEmptyCompletion(t *testing.T) {
+	choice := func(msg map[string]any, finish string) map[string]any {
+		return map[string]any{"choices": []any{map[string]any{"message": msg, "finish_reason": finish}}}
+	}
+	cases := []struct {
+		name string
+		resp map[string]any
+		want bool
+	}{
+		{"无 choices", map[string]any{}, true},
+		{"无 message", map[string]any{"choices": []any{map[string]any{"finish_reason": "stop"}}}, true},
+		{"空 message + stop", choice(map[string]any{}, "stop"), true},
+		{"只有空正文", choice(map[string]any{"content": "  "}, "stop"), true},
+		{"有正文", choice(map[string]any{"content": "hi"}, "stop"), false},
+		{"只有推理", choice(map[string]any{"reasoning_content": "think"}, "stop"), false},
+		{"有工具调用", choice(map[string]any{"tool_calls": []any{map[string]any{"id": "c1"}}}, "stop"), false},
+		{"length 截断", choice(map[string]any{}, "length"), false},
+	}
+	for _, c := range cases {
+		if got := EmptyCompletion(c.resp); got != c.want {
+			t.Errorf("%s: EmptyCompletion=%v want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestSynthesizeStreamSingleTerminal 伪流式合成帧的顺序与收尾唯一性：
+// role → reasoning_content → content → tool_calls → 终态（带 usage）→ [DONE]，
+// 恰好一个 finish_reason、恰好一个 [DONE]，model 按 WithModelEcho 回显。
+func TestSynthesizeStreamSingleTerminal(t *testing.T) {
+	resp := map[string]any{
+		"id":      "cmpl-1",
+		"model":   "up-model",
+		"created": float64(123),
+		"choices": []any{map[string]any{
+			"index": 0,
+			"message": map[string]any{
+				"role":              "assistant",
+				"reasoning_content": "think",
+				"content":           "hello",
+				"tool_calls": []any{map[string]any{"id": "call-1", "type": "function",
+					"function": map[string]any{"name": "f", "arguments": "{}"}}},
+			},
+			"finish_reason": "tool_calls",
+		}},
+		"usage": map[string]any{"prompt_tokens": float64(1), "completion_tokens": float64(2), "total_tokens": float64(3)},
+	}
+	rec := httptest.NewRecorder()
+	if err := SynthesizeStream(rec, resp, WithModelEcho("up-model", "alias-model")); err != nil {
+		t.Fatalf("SynthesizeStream: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type=%q", ct)
+	}
+	body := rec.Body.String()
+	if n := strings.Count(body, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] 出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	if n := strings.Count(body, `"finish_reason":"tool_calls"`); n != 1 {
+		t.Fatalf("终态 finish_reason 出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	order := []string{`"role":"assistant"`, `"reasoning_content":"think"`, `"content":"hello"`, `"tool_calls"`, `"finish_reason":"tool_calls"`}
+	last := -1
+	for _, frag := range order {
+		at := strings.Index(body, frag)
+		if at < 0 {
+			t.Fatalf("缺少片段 %s:\n%s", frag, body)
+		}
+		if at <= last {
+			t.Fatalf("片段 %s 顺序不对:\n%s", frag, body)
+		}
+		last = at
+	}
+	if !strings.Contains(body, `"usage":{"completion_tokens":2`) {
+		t.Fatalf("终态帧缺 usage:\n%s", body)
+	}
+	if strings.Contains(body, `"model":"up-model"`) {
+		t.Fatalf("WithModelEcho 未生效:\n%s", body)
+	}
+}

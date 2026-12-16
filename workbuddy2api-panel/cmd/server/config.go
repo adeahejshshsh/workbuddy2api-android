@@ -113,6 +113,11 @@ type Config struct {
 		// 缺省 "1500ms"；"0" = 关闭（回到首帧否决窗口内零字节的旧行为）。
 		// 改动需重启进程。见 internal/server/headkeepalive.go。
 		HeadKeepalive string `json:"head_keepalive"`
+		// PseudoStream 伪流式：流式请求先把上游完整聚合，成功后再合成 SSE 下发。
+		// 流内断流/空完成时客户端还只收到注释帧，可以无损换号；代价是首个内容帧
+		// 等到整段生成完成（配合 server.head_keepalive 喂活连接）。缺省 false。
+		// 改动需重启进程。
+		PseudoStream bool `json:"pseudo_stream"`
 		// MaxBodyMB **所有**入站读体端点的请求体上限（MB，review P1-10）。
 		// 三态：null/缺省 = 64；0 = 32MB 安全上限；负值 = 报错。
 		//
@@ -1847,7 +1852,8 @@ func trimRedactList(in []string) []string {
 	return out
 }
 
-func (c *Config) normalizeBrandScope() error {	switch v := strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)); v {
+func (c *Config) normalizeBrandScope() error {
+	switch v := strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)); v {
 	case "", "all":
 		c.Features.SanitizeBrandScope = "identity"
 	case "identity":

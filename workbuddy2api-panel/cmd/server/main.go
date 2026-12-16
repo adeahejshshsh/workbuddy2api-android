@@ -665,6 +665,8 @@ func main() {
 		RestrictionHold: cfg.RestrictionHoldDur,
 		// 首帧心跳：等上游首帧期间补 SSE 注释帧（server.head_keepalive，缺省 1.5s）。
 		HeadKeepalive: cfg.HeadKeepaliveDur,
+		// 伪流式：先聚合再合成 SSE，流内断流/空完成可换号（server.pseudo_stream，缺省关）。
+		PseudoStream: cfg.Server.PseudoStream,
 		// 6020/6021 渠道排队：网关内先等一轮（features.busy_retry / busy_wait_seconds）。
 		// DeferredToolCall 残缺参数修复（features.repair_deferred_tool_args，默认关；
 		// 启动时读取）。只影响 DeferredToolCall，其它工具零改写。

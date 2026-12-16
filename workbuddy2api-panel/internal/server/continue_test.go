@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -705,5 +706,32 @@ func TestContinueFrameUsesBareModel(t *testing.T) {
 	}
 	if !strings.Contains(s, `"finish_reason":"length"`) {
 		t.Fatalf("截断终态帧缺少 length:\n%s", s)
+	}
+}
+
+// TestContinueReaderPseudoCutYieldsErrStreamCut 伪流式：上游断流（无 finish_reason、
+// 无 data: [DONE]）不再同账号盲重试、也不补 length 终态，而是把 upstream.ErrStreamCut
+// 交给上层换号。
+func TestContinueReaderPseudoCutYieldsErrStreamCut(t *testing.T) {
+	body := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
+	cut := `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) {
+		t.Errorf("伪流式断流不应发续写请求，实际 call=%d", call)
+		return http.StatusInternalServerError, ""
+	})
+	r := newTestContinueReader(t, up, body, io.NopCloser(strings.NewReader(cut)))
+	r.pseudo = true
+	raw, err := io.ReadAll(r)
+	if !errors.Is(err, upstream.ErrStreamCut) {
+		t.Fatalf("err=%v，应为 upstream.ErrStreamCut", err)
+	}
+	if !strings.Contains(string(raw), "半句") {
+		t.Fatalf("断流前已读到的正文应可读出（由上层聚合后丢弃）:\n%s", raw)
+	}
+	if strings.Contains(string(raw), `"finish_reason"`) {
+		t.Fatalf("伪流式断流不应补终态帧:\n%s", raw)
+	}
+	if len(*reqs) != 0 {
+		t.Fatalf("不应发续写请求，实际 %d 次", len(*reqs))
 	}
 }
