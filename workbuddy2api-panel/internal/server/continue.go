@@ -128,7 +128,12 @@ type continueReader struct {
 	errSeen  bool
 	id       string
 
-	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
+	blindRetried bool
+
+	// pseudo 伪流式模式：断流不再同账号盲重试、不再补 length 终态，
+	// 而是把 upstream.ErrStreamCut 交给上层换号（此时客户端只收到注释帧）。
+	pseudo bool
+	cutErr error // 断流盲重试已用（每请求一次；见 canContinue）
 
 	starvedTried bool // 空截断救援已用（每请求一次；见 tryStarvedRetry）
 
@@ -333,6 +338,9 @@ func (r *continueReader) Read(p []byte) (int, error) {
 		err := r.pendingErr
 		r.pendingErr = nil
 		return 0, err
+	}
+	if r.cutErr != nil {
+		return 0, r.cutErr
 	}
 	return 0, io.EOF
 }
@@ -861,6 +869,17 @@ func (r *continueReader) finishStream(sawDone bool) {
 	// finish_reason）。客户端此前会看到「被标 completed 的中途截断」——这里把
 	// 本层早就知道的事实落到客户端可见的协议字段里（本文件开头那条契约：上层看到
 	// 的永远是「一条完整且恰好一个终态」的流；此前只记日志、没落帧）。
+	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层换号。
+	// 已读到的内容都进了聚合体（客户端一个内容字节都没收到），这里丢掉的只是这次尝试。
+	if r.pseudo && r.cutNoFinish(sawDone) {
+		if r.clientGone() {
+			r.done = true
+			return
+		}
+		r.cutErr = upstream.ErrStreamCut
+		r.done = true
+		return
+	}
 	if r.cutNoFinish(sawDone) {
 		// 归因分流：读错误是「客户端先断开」时，上游只是被动跟着断——报成「疑似
 		// 上游断流」会把排障引向错误方向（实测就踩过：189s 那条被当成上游故障，
@@ -1037,6 +1056,11 @@ func (r *continueReader) canContinue(sawDone bool) bool {
 		// max_tokens，每回合 8192）。例外见 limitedButContinuable。
 		return false
 	case r.cutNoFinish(sawDone):
+		if r.pseudo {
+			// 伪流式：客户端只收到注释帧，换号比同账号盲重试更有价值
+			// （同一账号再撞一次仍是断流）。交给上层按 ErrStreamCut 处理。
+			return false
+		}
 		// 段无 finish 结束 = 上游偶发断流（线上实测：15 次续写里 1 次）。已产出内容时
 		// 允许一次盲重试：重试请求体把已收内容作为 assistant 前缀，幂等不重复。
 		// 主段同样给（此前只给 seg>0）——主段断流不是「请求本身失败」，它已经产出过

@@ -107,3 +107,33 @@ func TestHeadKeepaliveStopsWaitOnClientGone(t *testing.T) {
 		t.Fatal("W1-05：客户端已断，StreamHint 仍在等上游首帧（协程被钉住）")
 	}
 }
+
+// TestPseudoKeepaliveComments 伪流式聚合期间的保活：按间隔写注释帧、stop 之后一条都不再写；
+// every<=0 时与不挂完全一致（零写入，也不提前提交响应头）。
+func TestPseudoKeepaliveComments(t *testing.T) {
+	rec := httptest.NewRecorder()
+	stop := PseudoKeepalive(rec, 5*time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+	stop()
+	n := strings.Count(rec.Body.String(), ": keepalive")
+	if n == 0 {
+		t.Fatal("聚合期间没有写注释帧")
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type=%q", ct)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if m := strings.Count(rec.Body.String(), ": keepalive"); m != n {
+		t.Fatalf("stop 之后还在写注释帧：%d → %d", n, m)
+	}
+
+	quiet := httptest.NewRecorder()
+	PseudoKeepalive(quiet, 0)()
+	time.Sleep(20 * time.Millisecond)
+	if quiet.Body.Len() != 0 {
+		t.Fatalf("every<=0 应零写入，实际 %q", quiet.Body.String())
+	}
+	if ct := quiet.Header().Get("Content-Type"); ct != "" {
+		t.Fatalf("every<=0 不应提前设置 SSE 头，实际 %q", ct)
+	}
+}

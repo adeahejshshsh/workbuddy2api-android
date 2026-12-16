@@ -139,6 +139,9 @@ type Config struct {
 	// 0 = 关闭（回到「首帧否决窗口内零字节」的旧行为）。见 headkeepalive.go。
 	HeadKeepalive time.Duration
 
+	// PseudoStream 伪流式开关（server.pseudo_stream）。见 chatCompletions 流式分支。
+	PseudoStream bool
+
 	// BusyRetry 6020/6021 渠道排队时，先在网关内按上游 retry_after 等一轮再试一次
 	// （features.busy_retry，默认开）。见 chatCompletions 的 ErrUpstreamBusy 分支。
 	BusyRetry bool
@@ -3142,7 +3145,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 上游「200 已开流 + 一帧 error」是真实形态（6004 限流、内容拦截、审核），
 		// 此前在读第一帧之前就 NoteSuccess + 清 11102 负缓存 + 绑粘性 → 被限流的号
 		// 记成健康、粘性把会话钉死在它身上，后续每一轮都打同一个限流号。
-		if peek.Stream {
+		if peek.Stream && !h.cfg.PseudoStream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
 			// 截断自动续写（见 continue.go）：上游 finish_reason=length 且为纯文本/推理
@@ -3513,12 +3516,72 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			cont.Close()
 			return
 		}
-		resp, err := upstream.Aggregate(rc)
-		rc.Close()
-		if err != nil {
-			// 被拒/解析失败的聚合体，不能当成「缓存的抢救形态有效」的证据。
-			h.rescue.forget(rescueKeyOf())
-			rescueInvalidated = true
+		// 伪流式：先聚合、成功后再合成 SSE。断流/空完成发生在客户端零内容阶段，
+		// 因此可以按账号轮转换号；聚合期间只写 SSE 注释帧保活。
+		var pseudoResp map[string]any
+		if peek.Stream {
+			st.status = http.StatusOK
+			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
+				h.cfg.Upstream.BudgetFloorFor(body, acct.Realm()))
+			cont.narrationOff = h.loadLive().NarrationOff
+			cont.pseudo = true
+			stats := newChatStatsReaderSince(cont, st.start)
+			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
+			var aerr error
+			pseudoResp, aerr = upstream.Aggregate(stats)
+			stopKeepalive()
+			// 显式 Close，不 defer：伪流式失败会 continue 下一轮，defer 会把每个失败段的
+			// fd 堆到函数返回才释放。
+			cont.Close()
+			if aerr != nil {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeStreamError
+				lastErr = aerr
+				fail(acct.UID)
+				if r.Context().Err() != nil {
+					st.status = 499
+					st.outcome = reqlog.OutcomeInterrupted
+					break
+				}
+				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 聚合失败（客户端零内容）换号: %s",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, logfmt.Truncate(aerr.Error(), 200))
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
+			if upstream.EmptyCompletion(pseudoResp) {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeStreamError
+				lastErr = errors.New("empty upstream completion")
+				failKeepBinding(acct.UID)
+				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 空完成（零正文/零工具）换号",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
+			}
+			// 聚合期间 stats 看到的 usage.quota 与流式路径同口径。
+			if _, pct, resetAt, ok := stats.Quota(); ok {
+				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+			}
+			st.ttfb = stats.TTFB()
+		}
+		var resp map[string]any
+		var err error
+		if peek.Stream {
+			resp = pseudoResp
+		} else {
+			resp, err = upstream.Aggregate(rc)
+			rc.Close()
+			if err != nil {
+				// 被拒/解析失败的聚合体，不能当成「缓存的抢救形态有效」的证据。
+				h.rescue.forget(rescueKeyOf())
+				rescueInvalidated = true
+			}
 		}
 		// 空截断救援（starved.go）：额度被思考吃光、正文零字节、finish_reason=length。
 		// 非流式这一侧没有续写通道，救援在这里做 —— 同预算关思考重发一次、重新聚合。
@@ -3707,9 +3770,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			resp["model"] = aliasEcho
 		}
 		learnRescue()
-		// 先 marshal 再写（bug #18）：writeJSON 内部失败会回 500，但表格流水行/
-		// reqlog 此前仍记 200 + success —— 排查时看不到这次失败。
-		if raw, merr := json.Marshal(resp); merr == nil {
+		if peek.Stream {
+			// 伪流式：上游已完整成功，把聚合体展开成 OpenAI 兼容 SSE 下发。
+			if serr := upstream.SynthesizeStream(w, resp, upstream.WithModelEcho(bareModel, aliasEcho)); serr != nil {
+				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 合成 SSE 写出失败: %v",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, serr)
+				st.status = 499
+				st.outcome = reqlog.OutcomeInterrupted
+				return
+			}
+			st.status = http.StatusOK
+			st.outcome = reqlog.OutcomeSuccess
+		} else if raw, merr := json.Marshal(resp); merr == nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			// 写客户端失败要看错误（bug #13）：客户端在响应体写一半时断开（Agent 点
