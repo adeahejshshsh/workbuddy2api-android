@@ -88,6 +88,10 @@ type chatStat struct {
 	budget *dailyBudget
 
 	finishReason string
+	// effort 本次实际生效的思考档位（降级/补默认档后的出站值）；
+	// effortReq 客户端原始请求档位（见 reqlog.Event 同名字段注释）。
+	effort    string
+	effortReq string
 
 	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
 	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
@@ -137,7 +141,36 @@ func newChatStat(now time.Time, body []byte, stream bool, budget *dailyBudget) *
 	if stream {
 		mode = "stream"
 	}
-	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1, budget: budget}
+	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1, budget: budget,
+		effortReq: effortFromBody(body)}
+}
+
+// effortFromBody 读取请求/出站体里表达的思考档位（reasoning_effort / reasoningEffort /
+// reasoning.effort，小写归一）；都没有时若 thinking.type=disabled 视为 "off"。
+// 用于记录事件页的「客户端请求档位 vs 生效档位」（issue #393 的筛选依赖它）。
+func effortFromBody(body []byte) string {
+	var obj struct {
+		ReasoningEffort      string `json:"reasoning_effort"`
+		ReasoningEffortCamel string `json:"reasoningEffort"`
+		Reasoning            struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
+		Thinking struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+	}
+	if json.Unmarshal(body, &obj) != nil {
+		return ""
+	}
+	for _, s := range []string{obj.ReasoningEffort, obj.ReasoningEffortCamel, obj.Reasoning.Effort} {
+		if v := strings.ToLower(strings.TrimSpace(s)); v != "" {
+			return v
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(obj.Thinking.Type), "disabled") {
+		return "off"
+	}
+	return ""
 }
 
 // done 幂等落一行表格日志。
@@ -768,6 +801,8 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
 		e.FinishReason = s.finishReason
+		e.ReasoningEffort = s.effort
+		e.ReasoningEffortRequested = s.effortReq
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens

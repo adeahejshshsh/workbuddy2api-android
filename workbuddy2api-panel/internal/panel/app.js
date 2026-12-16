@@ -76,7 +76,7 @@ let refTimer = null;
 /* 视图级筛选状态（模块级声明放在文件顶部，避免顶层 go() 早于声明执行时踩 TDZ）。 */
 let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
 let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
-let reqFilter = { q: '', outcome: '' };
+let reqFilter = { q: '', outcome: '', effort: '' };
 let reqEntries = [];
 // reqErrText 请求记录接口的错误文案（bug #1）：renderRequestTable 会被筛选防抖与
 // 下拉 change 单独调用，读不到 loadLogs 的局部变量 —— 用模块级变量承载。
@@ -1975,18 +1975,34 @@ function renderRequestMetrics(m, entries) {
 /* reqModelCell 模型列：降级过就显示「请求模型 ⤳ 实际模型」，hover 给出完整说明。
    model_eff 记的是出站线协议原值（通常裸名），不造域前缀——造了就和上游实际收到的
    名字对不上，排障时会被误导。 */
+/* 客户端显式关思考的表述见下方 eventEffortOffReq（放在 reqModelCell 之后，
+   与 reqModelCell 一起被前端纯函数切片测试收录）。 */
 function reqModelCell(e) {
   const want = e && e.model || '';
   const eff = e && e.model_eff || '';
   // 落在哪个域（issue #320）：cn 与 global 有同名模型，而 Model / ModelEff 常是不带域
-  // 前缀的裸名 —— 没有这一列，裸名只能两边都认，看不出这条到底打到了谁。
-  // 后端 reqlog.Event.Realm 由 logging.go 的 event() 从 stat.realm（= acct.Realm()）写入。
-  // 老归档行没有这个键：不给标签也不臆测（空串 ≠ cn）。
+  // 前缀的裸名 —— 没有这一列，裸名只能两边都认。
   const realmTag = e && e.realm === 'global' ? ' <span class="realm-tag">国际版</span>'
     : (e && e.realm ? ' <span class="realm-tag">国内版</span>' : '');
-  const head = esc(want || '—') + realmTag;
+  const effortTag = eventEffortOff(e)
+    ? ' <span class="tag mute" title="客户端显式关闭思考（off），网关原样透传。标题生成、上下文摘要、压缩、Timeline 报告等辅助请求常这么发——它们的前缀与主对话不同，缓存命中率天然偏低，不是网关改的">off</span>'
+    : (e && e.reasoning_effort ? ' <span class="tag mute" title="本次生效的思考档位">' + esc(e.reasoning_effort) + '</span>' : '');
+  const head = esc(want || '—') + realmTag + effortTag;
   if (!eff || eff === want) return head;
   return head + ' <span class="muted" title="' + esc('6004 模型级限流 → 已改用 ' + eff) + '">⤳</span> ' + esc(eff);
+}
+
+/* 客户端显式关思考的表述：off/none/disabled（与 upstream effortValueOff 同口径）。
+   标题生成 / 摘要 / 压缩 / Timeline 报告等辅助请求会带 reasoning_effort=off，
+   其前缀与主对话不同、缓存命中率天然偏低 —— 它们不是网关主动关思考（issue #393）。 */
+function eventEffortOffReq(v) {
+  const s = String(v || '').trim().toLowerCase();
+  return s === 'off' || s === 'none' || s === 'disabled';
+}
+
+// 这一行显示/请求的档位是否「关闭思考」：有生效档看生效档，否则看客户端原始请求。
+function eventEffortOff(e) {
+  return eventEffortOffReq((e && e.reasoning_effort) || (e && e.reasoning_effort_requested));
 }
 
 /* reqMatch 请求记录筛选：q 对 IP/UA/模型/账号/请求 ID 做空格分词的 AND 包含匹配，
@@ -1994,6 +2010,7 @@ function reqModelCell(e) {
 function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
+  if (f.effort && eventEffortOff(e) !== (f.effort === 'off')) return false;
   if (f.q) {
     const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.model_eff, e && e.account, e && e.request_id]
       .filter(Boolean).join(' ').toLowerCase();
@@ -2217,6 +2234,10 @@ if ($('reqQ')) $('reqQ').oninput = () => {
 };
 if ($('reqOutcome')) $('reqOutcome').onchange = () => {
   reqFilter.outcome = $('reqOutcome').value;
+  renderRequestTable();
+};
+if ($('reqEffort')) $('reqEffort').onchange = () => {
+  reqFilter.effort = $('reqEffort').value;
   renderRequestTable();
 };
 if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
