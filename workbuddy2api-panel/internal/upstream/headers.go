@@ -34,7 +34,7 @@ const (
 	// 为什么没退回 5.9.3：5.11.3 这套指纹已用真 CN 号实测通过（warm model rates /
 	// chat 200 / 工具调用 200 / balance_all 200，2026-11-16），而版本号退回会让 UA 与
 	// 分发包脱节——那才是更显眼的指纹。缺的头按 realm 补，比整包退回更接近真实客户端。
-	defaultClientVersion = "5.12.3"
+	defaultClientVersion = "5.13.1"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本，CN 档：取该分发包自带的
 	// @genie/agent-cli（cli/package.json），5.12.3 包带 2.181.0（客户端
 	// resolveBundledCliUserAgent() 原样拼成 `CLI/<ver>`，所以 CLI 段随包走）。
@@ -44,7 +44,7 @@ const (
 	// 2.176.0 套到 GL 上，UA 会拼成「workbuddy-ai/5.9.4 + CLI/2.176.0」——官方从来
 	// 不发这种组合，等于自造指纹。
 	// config upstream.cli_version 可覆盖（空 = 内置默认）。
-	defaultCliVersion = "2.181.0"
+	defaultCliVersion = "2.185.0"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
@@ -263,6 +263,17 @@ func (c *Client) rpcUAFor(a *auth.Auth) string {
 
 // privateDataFor X-Private-Data 取值：判定维度是**发行版**，不是账号形态。
 //
+// v3ProbeUA /v3/config 目录探测的官方 UA（真机实测形态）。
+//
+// 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 改为 RPC 层三段式
+// （CN `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
+//  GL `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`），并带 X-Requested-With。
+func (c *Client) v3ProbeUA(a *auth.Auth) string {
+	ver := c.clientVersionFor(a)
+	brand := uaBrandFor(a)
+	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + c.cliVersionFor(a)
+}
+//
 // 反编译 applyPrivateDataHeaderPolicy：A = resolveModelOptimizationEnabled(...)
 // = (t,i,n) => typeof t=="boolean" ? t : !n && (i ?? true)，其中
 // productDefault = !productFeatures.DefaultModelOptimizationOff；
@@ -318,6 +329,33 @@ func (c *Client) billingUA(a *auth.Auth) string {
 	}
 	// 按账号 realm 取版本段（报告 #3）：global 号的 billing UA 此前恒为 CN 版本。
 	return "WorkBuddy/" + c.clientVersionFor(a)
+}
+
+// isCheckinPath 签到族（每日签到 / 签到活动状态）两条 billing 路径。
+func isCheckinPath(p string) bool {
+	return strings.HasSuffix(p, "/billing/meter/daily-checkin") ||
+		strings.HasSuffix(p, "/billing/meter/checkin-activity-status")
+}
+
+// checkinUA 签到族的出站 UA；空串表示沿用 billingUA。
+//
+// 5.12.0 起客户端只给这两条路径换 UA：resolveCheckinClientUserAgent 按版本门限
+// （≥5.12.0）取 app.userAgentFallback（Chromium + WorkBuddy/<ver> + Chrome/Electron）。
+// 2026-12-16 动态抓包实测（checkin-activity-status）：
+//
+//	CN: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
+//	GL: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
+func (c *Client) checkinUA(a *auth.Auth) string {
+	if c == nil || c.attributionClientName() == "SaaS" {
+		return ""
+	}
+	ver := c.clientVersionFor(a)
+	const suffix = " Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	const head = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+	if a != nil && a.IsGlobal() {
+		return head + "WorkBuddyAI/" + ver + " workbuddy-ai/" + ver + suffix
+	}
+	return head + "WorkBuddy/" + ver + suffix
 }
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
@@ -775,6 +813,8 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Accept-Language", acceptLanguageFor(a))
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	} else if ua := c.checkinUA(a); ua != "" && isCheckinPath(req.URL.Path) {
+		req.Header.Set("User-Agent", ua)
 	} else if ua := c.billingUA(a); ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}

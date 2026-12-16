@@ -272,7 +272,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	// enhance-1.0 四个 chat 模型，代价是**同一账号在几毫秒内出现三种客户端身份**
 	// （风控视角就是「一个账号同时换三个客户端」）。那四个模型实际用处不大，
 	// 换身份一致性更划算。若日后需要，恢复下面两行并在 mergeV3Routes 里加回。
-	v3DesktopCh := probeV3(c.defaultWorkBuddyUAFor(a))
+	v3DesktopCh := probeV3(c.v3ProbeUA(a))
 	enterpriseCh := make(chan probeResult, 1)
 	go func() {
 		// 企业端点家族：/v2 首选 → /console 兜底（既有探活序，零回归）。
