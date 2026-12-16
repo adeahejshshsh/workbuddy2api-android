@@ -263,6 +263,19 @@ func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	return t > 0 && (e.creditsKnown || e.creditsTotal > 0) && e.credits <= t
 }
 
+// mediaReserveBlocked 报告「扣完本次预估 cost 后余额会跌破保留线」。
+// 与 reserveBlocked 同一阈值口径（uid > 域 > 全局），但按本次成本预判；
+// 0 成本 / 免费档 / 余额未知（creditsTotal==0）/ 保留线 0 一律放行。
+// 只是媒体派发前闸门（图片/视频一次扣 0.27~103 积分），不用于对话选号。
+// 调用方须持锁。
+func (p *Pool) mediaReserveBlocked(e *entry, model string, cost float64) bool {
+	if cost <= 0 || p.modelFreeOf(e, model) {
+		return false
+	}
+	t := p.reserveThresholdFor(e)
+	return t > 0 && e.creditsTotal > 0 && float64(e.credits)-cost < float64(t)
+}
+
 // modelFreeOf 报告 (账号域, 模型) 是否免费档：上游目录倍率数值为 0。
 // 与 floorBlockedForRealmModel 同一查表，两条保号判据对「收费/免费」的口径必然一致。
 // model 为空 / 目录未覆盖 / 倍率异常 → false（保守：当付费处理，免费豁免宁可不发）。

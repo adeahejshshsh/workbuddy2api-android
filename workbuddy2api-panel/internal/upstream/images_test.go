@@ -1,6 +1,9 @@
 package upstream
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestNonChatModelAndGenerationKind 非对话模型判定必须覆盖媒体生成标签：
 // 出图（text-to-image / image-to-image）与出视频（text-to-video / image-to-video）。
@@ -105,5 +108,39 @@ func TestGenerationModelsRouteFilter(t *testing.T) {
 	}
 	if !cn["brand-new-image-v9"] || !gl["brand-new-image-v9"] {
 		t.Fatalf("未实测的模型应照旧列出（不隐藏能力）：cn=%v global=%v", cn, gl)
+	}
+}
+
+// TestMarkModelGoneHidesFromGenerationModels 实测「本域无路由」（14401/11102）的媒体
+// 模型：TTL 内从单列里隐藏，不再让客户端照列表选一个必 400 的模型；过期后重新露出。
+func TestMarkModelGoneHidesFromGenerationModels(t *testing.T) {
+	c := &Client{}
+	c.stashGenerationModels("global", []ModelInfo{
+		{ID: "brand-new-image-v9", Tags: []string{"text-to-image"}},
+		{ID: "hy-image-3.5", Tags: []string{"text-to-image"}},
+	})
+	c.MarkModelGone("global", "brand-new-image-v9")
+	ids := map[string]bool{}
+	for _, m := range c.GenerationModels("global") {
+		ids[m.ID] = true
+	}
+	if ids["brand-new-image-v9"] {
+		t.Fatalf("已实测无路由的模型 TTL 内不得再列出：%v", ids)
+	}
+	if !ids["hy-image-3.5"] {
+		t.Fatalf("未标记的模型应照旧列出：%v", ids)
+	}
+	if c.ModelGone("cn", "brand-new-image-v9") {
+		t.Fatalf("标记按 realm 隔离：cn 不得受影响")
+	}
+	// 过期后自动重新可见（模拟 TTL 到点）
+	c.modelGoneMu.Lock()
+	c.modelGone["global:brand-new-image-v9"] = time.Now().Add(-modelGoneTTL - time.Second)
+	c.modelGoneMu.Unlock()
+	if c.ModelGone("global", "brand-new-image-v9") {
+		t.Fatalf("TTL 过期后应忘掉该标记")
+	}
+	if c.ModelGone("global", "") || c.ModelGone("", "x") {
+		t.Fatalf("空 realm/model 不得命中")
 	}
 }

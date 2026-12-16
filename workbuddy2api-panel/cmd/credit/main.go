@@ -124,12 +124,13 @@ type accountResult struct {
 }
 
 type resourcePackage struct {
-	CapacityRemain      int64 `json:"CapacityRemain"`
-	CapacityUsed        int64 `json:"CapacityUsed"`
-	CapacitySize        int64 `json:"CapacitySize"`
-	CycleCapacityRemain int64 `json:"CycleCapacityRemain"`
-	CycleCapacityUsed   int64 `json:"CycleCapacityUsed"`
-	CycleCapacitySize   int64 `json:"CycleCapacitySize"`
+	CapacityRemain      int64  `json:"CapacityRemain"`
+	CapacityUsed        int64  `json:"CapacityUsed"`
+	CapacitySize        int64  `json:"CapacitySize"`
+	CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
+	CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+	CycleCapacitySize   int64  `json:"CycleCapacitySize"`
+	CapacityUnit        string `json:"CapacityUnit"`
 }
 
 // packageRemainUsed 与 billing.go:203-258 一致
@@ -302,13 +303,17 @@ func fetchUserResource(af *authFile) (remain, used, size int64, packs int, err e
 	if env.Code != 0 {
 		return 0, 0, 0, 0, fmt.Errorf("code=%d %s", env.Code, env.Msg)
 	}
+	packs = 0
 	for _, a := range env.Data.Response.Data.Accounts {
+		if u := strings.ToLower(strings.TrimSpace(a.CapacityUnit)); u != "" && u != "credits" && u != "credit" {
+			continue
+		}
 		r, u, s := packageRemainUsed(a)
 		remain += r
 		used += u
 		size += s
+		packs++
 	}
-	packs = len(env.Data.Response.Data.Accounts)
 	if size > 0 {
 		if derived := size - remain; derived > used {
 			used = derived

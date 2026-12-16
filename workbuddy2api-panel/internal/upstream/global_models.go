@@ -192,7 +192,10 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	seen := make(map[string]bool, len(names))
 	merged := make([]string, 0, len(names))
 	for _, id := range names {
-		if id == "" || seen[id] {
+		// 媒体/非对话条目不得进对话名单。企业端点窄表只给 id（没有 tags），
+		// nonChatModel 按 tags 判不出来；按已知媒体模型表兜底——否则已下架的
+		// gpt-image-2.5-sunburst 这类「目录还列着、实调 14401」的模型会漏进 /v1/models。
+		if !visibleChatModelID(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -206,6 +209,14 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	c.globalModels.lastFail = time.Time{}
 	c.globalModels.Unlock()
 	return merged, infos
+}
+
+// visibleChatModelID 报告 id 能否作为对话模型进 global 的 /v1/models 名单。
+// 企业端点窄表只有 id 没有 tags，nonChatModel 判不出来，按已知媒体模型表兜底：
+// 已下架/只在他域有路由的出图出视频模型不能混进对话名单（实测 14401/14407）。
+func visibleChatModelID(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && !nonChatModel(id, 0, nil) && !knownMediaModel(id)
 }
 
 // probeGlobalModels 发起一次 global 模型目录探测（v3-config-merge + desktop-ua）：
