@@ -42,7 +42,7 @@ func TestContentBlockedStripsToolDescriptionsAndRetries(t *testing.T) {
 					StatusCode: 400,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body: io.NopCloser(strings.NewReader(
-						`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`)),
+						`{"code":11140,"msg":"Illegal API invocation from an unapproved channel"}`)),
 				}, nil
 			}
 			// chat 路径出站恒为 stream=true，成功响应必须是 SSE（否则会被判
@@ -96,7 +96,7 @@ func TestContentBlockedStripsToolDescriptionsAndRetries(t *testing.T) {
 // 也不能把错误吞掉 —— 必须仍然回 400 + content_blocked。
 func TestContentBlockedWithoutToolsStillFails(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 400, `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`, false
+		return 400, `{"code":11140,"msg":"Illegal API invocation from an unapproved channel"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
@@ -137,7 +137,7 @@ func TestContentBlockedSanitizeOffRescuedOnce(t *testing.T) {
 					StatusCode: 400,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body: io.NopCloser(strings.NewReader(
-						`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`)),
+						`{"code":11140,"msg":"Illegal API invocation from an unapproved channel"}`)),
 				}, nil
 			}
 			return &http.Response{

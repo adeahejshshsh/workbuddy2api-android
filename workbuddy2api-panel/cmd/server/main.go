@@ -211,8 +211,8 @@ func main() {
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
 	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetAccountRouting(cfg.Pool.AccountPriority, cfg.Pool.AccountShare)
-	p.SetStrategy(cfg.Pool.SelectionStrategy) // 选号策略（weighted/round_robin/sequential）
-	p.SetBalanceWindow(balanceWindowOf(cfg))  // 窗口用量调度（默认 1h，"0" 关停）
+	p.SetStrategy(cfg.Pool.SelectionStrategy)        // 选号策略（weighted/round_robin/sequential）
+	p.SetBalanceWindow(balanceWindowOf(cfg))         // 窗口用量调度（默认 1h，"0" 关停）
 	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit) // 每账号每日积分预算（0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
@@ -659,6 +659,8 @@ func main() {
 		SoftCooldown:   cfg.SoftRateDur,
 		MaxBodyMB:      cfg.ServerMaxBodyMB,
 		MetricsEnabled: cfg.MetricsEnabled,
+		// 大请求体图片整形（默认关闭；WB2A_SHAPE_MAX_BYTES 开启）。
+		Shape: server.ShapeOptionsFromEnv(),
 		// 11140 连坐全池暂停（upstream.restriction_hold_seconds，启动时读取）。
 		RestrictionHold: cfg.RestrictionHoldDur,
 		// 首帧心跳：等上游首帧期间补 SSE 注释帧（server.head_keepalive，缺省 1.5s）。
@@ -1094,8 +1096,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelAliases:  livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		BareRealm:     newCfg.Models.BareRealm,
 		// 模型路由热生效：面板保存即重建快照。
-		ModelRoutes: newCfg.Models.Routes,
-		HiddenModels:  livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
+		ModelRoutes:  newCfg.Models.Routes,
+		HiddenModels: livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
 		ThinkingEnabled:        newCfg.Thinking.Enabled,
 		ThinkingDefaultEffort:  newCfg.Thinking.DefaultEffort,
@@ -1137,8 +1139,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm)
 	p.SetReserveCreditsByUID(newCfg.Pool.ReserveCreditsByUID) // 账号级覆盖热生效（#68）
 	p.SetAccountRouting(newCfg.Pool.AccountPriority, newCfg.Pool.AccountShare)
-	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效
-	p.SetBalanceWindow(balanceWindowOf(newCfg))  // 窗口用量调度热生效
+	p.SetStrategy(newCfg.Pool.SelectionStrategy)        // 选号策略热生效
+	p.SetBalanceWindow(balanceWindowOf(newCfg))         // 窗口用量调度热生效
 	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit) // 每日预算热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
@@ -1214,7 +1216,7 @@ func normalizeForCompare(raw []byte, orig map[string]any) map[string]any {
 // applyCNBase 把 config 里的国内版 base 与换域候选写进上游 client。
 //
 // 顺序有意义：**先**写换域候选，**再**写显式 billing_base —— 运维显式指定 base
-//（自建/反代/改指 codebuddy.cn）时必须关掉换域：备用域是官方站点，不能让用户的 token
+// （自建/反代/改指 codebuddy.cn）时必须关掉换域：备用域是官方站点，不能让用户的 token
 // 被发到一台他没选中的主机上。空 base 保持内置默认，不覆盖。
 func applyCNBase(up *upstream.Client, cfg *Config) {
 	if cfg.Cn.ChatBase != "" {
@@ -1247,7 +1249,7 @@ func restartRequiredFields(prev, next map[string]any) []string {
 		// 手工凭证表本身热生效（见 saveConfig）。
 		"features.three_d_auto_token",
 		"cn.chat_base", "cn.billing_base", // base 在启动时注入（上游 PR #220）
-		"cn.billing_fallback", // 换域候选同样只在装配期写进上游 client（上游 #360）
+		"cn.billing_fallback",  // 换域候选同样只在装配期写进上游 client（上游 #360）
 		"models.hidden",        // 列表过滤与点名拒绝在 Handler 构造时快照（上游 PR #225）
 		"models.allowed",       // 同上（issue #68）
 		"upstream.dns_servers", // Dialer 在启动时构造（上游 PR #144）

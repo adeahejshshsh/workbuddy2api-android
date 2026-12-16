@@ -30,6 +30,12 @@ import (
 // ErrBadParams 皆有可能（Classify 词表不含 11133），hint 层自带判定（hint 是补充
 // 说明非权威分类，误判代价只是多一条中性补充说明）；其余走 Kind 一对一映射。
 func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
+	// 11‑-128「请求被拦截，请重新发送」：渠道校验的**建议重发**暂停，与账号
+	// 无关。走到 hint 时同请求重发预算已经用完（handler 里 2 次），能做的只有等
+	// 这一轮过去重试，换号只会让下一个健康号撞同一堵墙。
+	if IsAdvisoryBlock(msg) {
+		return "upstream's channel check rejected this request (11‑-128) even after automatic resends; retry the turn — switching accounts will not help"
+	}
 	// 11103「Backend [x] is not supported」：模型的上游后端没启用/配置不全。上游自带的
 	// displayTips 就是「请换其他模型」，但客户端看到的那份在工作区里、日志里只剩一句
 	// 英文；这里点名「换号无用」，省掉一轮全池轮转与「账号是不是挂了」的误判。
