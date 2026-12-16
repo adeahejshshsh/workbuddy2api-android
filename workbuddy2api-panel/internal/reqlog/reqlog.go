@@ -128,7 +128,13 @@ type Event struct {
 	OK               bool   `json:"ok"`
 	Outcome          string `json:"outcome"`
 	FinishReason     string `json:"finish_reason,omitempty"`
-	DurationMs       int64  `json:"duration_ms"`
+	// ReasoningEffort 本次实际生效的思考档位（降级后出站值）。
+	// ReasoningEffortRequested 客户端原始请求档位（injectThinking 补默认档之前）。
+	// 两者分开：只报生效值时，「客户端设了 max、日志显示 high」分不清是没发还是被降级。
+	// Requested 刻意不带 omitempty：旧归档行没有该键，新行恒有（空串 = 确认客户端没发）。
+	ReasoningEffort          string `json:"reasoning_effort,omitempty"`
+	ReasoningEffortRequested string `json:"reasoning_effort_requested"`
+	DurationMs               int64  `json:"duration_ms"`
 	TTFBMs           int64  `json:"ttfb_ms,omitempty"`
 	Attempts         int    `json:"attempts,omitempty"`
 	PromptTokens     int64  `json:"prompt_tokens,omitempty"`

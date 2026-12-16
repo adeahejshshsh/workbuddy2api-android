@@ -2289,6 +2289,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var lastOutbound []byte
 	chatMeta.OnOutbound = func(b []byte) {
 		lastOutbound = append(lastOutbound[:0], b...)
+		// 出站体里的档位是降级/补默认档后的生效值（st.effortReq 是客户端原值）。
+		st.effort = effortFromBody(b)
 	}
 
 	// 静默回合救援（issue #44）：客户端声明了 tools，模型却只回一句 stop —— agent

@@ -45,3 +45,19 @@ func TestAccMultiSelectAndThemeWiring(t *testing.T) {
 		}
 	}
 }
+
+// 请求记录页的推理筛选接线（上游 cc8fb0c1 的语义，落在本仓请求记录表）。
+func TestRequestLogEffortFilterWiring(t *testing.T) {
+	js := readPanelFile(t, "app.js")
+	html := readPanelFile(t, "index.html")
+	for _, want := range []string{
+		`id="reqEffort"`, `<option value="off">关闭思考</option>`,
+		`function eventEffortOffReq(`, `s === 'off' || s === 'none' || s === 'disabled'`,
+		`eventEffortOff(e) !== (f.effort === 'off')`,
+		`$('reqEffort').onchange`,
+	} {
+		if !strings.Contains(js, want) && !strings.Contains(html, want) {
+			t.Errorf("缺少推理筛选接线 %q", want)
+		}
+	}
+}
