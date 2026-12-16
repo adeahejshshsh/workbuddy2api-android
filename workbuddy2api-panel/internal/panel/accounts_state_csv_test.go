@@ -54,10 +54,12 @@ func TestAppJSAccountStateFilterWiring(t *testing.T) {
 	html := readPanelFile(t, "index.html")
 	for _, want := range []string{
 		`id="accStateFilter"`, `id="btnAccStateCsv"`,
-		`(s.auth_state || '') === accStateFilter`,
+		`accStateOf(s) === accStateFilter`,
 		// 本仓不另判 session_dead：label 统一由 ACC_STATES.find(auth_state) 取，
 		// 保留 disabledKind 的 tone 与 disabledAge 的「多久以前」（上游没有这两样）。
 		`ACC_STATES.find(([k]) => k === s.auth_state)`,
+		// 暂停号单独归「已暂停选号」伪状态（#384 最终口径：非 ok 的 auth_state 原样保留）。
+		`if (s.paused) return 'paused';`,
 		`accStateCsvText(lastVisibleAccounts)`,
 	} {
 		if !strings.Contains(html, want) && !strings.Contains(js, want) {
