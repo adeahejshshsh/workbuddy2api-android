@@ -86,6 +86,9 @@
   "features": {
     "sanitize_blacklist_fingerprints": true,
     "sanitize_brand_scope": "identity",
+    "redact_enabled": false,
+    "redact_words": [],
+    "redact_allow": [],
     "login_bind_proxy": true,
     "proxy_exit_lookup": false,
     "embeddings_enabled": false,

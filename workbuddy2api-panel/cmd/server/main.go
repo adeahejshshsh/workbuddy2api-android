@@ -326,6 +326,7 @@ func main() {
 	// 按模型/档位覆盖空闲上限（键 "model" 或 "model|effort"）。
 	up.SetModelIdleTimeouts(cfg.ModelIdleTimeoutDurations())
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
+	upstream.SetRedact(cfg.Features.RedactEnabled, cfg.Features.RedactWords, cfg.Features.RedactAllow)
 	// 把实际生效值打出来：这一行是 11128 排障的第一现场。关掉脱敏 =
 	// DSH 系客户端的 system 指纹逐字出站 = 每个请求都 400 11128，
 	// 而界面上只显示「请求被拦截」，看不出是配置被关了（线上 2026-11-20 实例）。
@@ -337,6 +338,9 @@ func main() {
 	}
 	// 身份类规则作用域（features.sanitize_brand_scope，缺省 all = 旧行为）。
 	up.SanitizeBrandIdentityOnly.Store(cfg.Features.SanitizeBrandScope != "all")
+	if cfg.Features.RedactEnabled {
+		log.Printf("出站 prompt 双向脱敏已启用（features.redact_enabled）：自定义脱敏词 %d 个（原值只在内存中）", len(cfg.Features.RedactWords))
+	}
 	// 出站 UA 与归属头（issue #42 + 上游同步）：
 	// UserAgent 非空则完全覆盖；ClientVersion/CliVersion 缺省对齐官方形态；
 	// ClientName 非空时 chat 路径注入 X-IDE-* 四头（用量归因对齐官方桌面端）。
@@ -1115,6 +1119,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	up.SanitizeBrandIdentityOnly.Store(newCfg.Features.SanitizeBrandScope != "all")
+	upstream.SetRedact(newCfg.Features.RedactEnabled, newCfg.Features.RedactWords, newCfg.Features.RedactAllow)
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)

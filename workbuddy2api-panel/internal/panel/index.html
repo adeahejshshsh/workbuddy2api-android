@@ -1981,6 +1981,15 @@ body.veil-open { overflow: hidden; }
                 identity（缺省）下用户自己写的内容逐字保留（实测 user 里的品牌词不触发上游拦截），
                 工具描述与 system 仍照常改写；all 会改写历史里的同名文本，等于篡改用户原文
                 （复述原文、代码里的标识符都会变），只在确实撞 11‑-128 时才用。改动即时生效。</span></label>
+            <div class="switch"><span class="lb">出站 Prompt 双向脱敏</span>
+              <input type="checkbox" name="redact_enabled"></div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">脱敏词</span>
+                <input name="redact_words" placeholder="AcmeCorp, 张三"></label>
+              <label class="fld"><span class="lb">从不脱敏</span>
+                <input name="redact_allow" placeholder="support@acme.com"></label>
+            </div>
+            <div class="hint">开启后，发给上游的 messages 里匹配到的 API key / 私钥 / JWT / Bearer / 口令赋值与上面的脱敏词会换成 <code>{{KIND_xxxxxxxx}}</code> 占位符；回复（流式与非流式）里的占位符再换回原值，客户端读到的始终是真值。原值只在网关内存里，不落盘不进日志；同值恒定同占位符。保存即热生效，只作用于 chat 的 messages（不动工具定义与其它端点）。</div>
             <div class="switch"><span class="lb">运行日志按天落盘（可导出 ZIP）</span>
               <input type="checkbox" name="panel_log_enabled"></div>
             <div class="row">

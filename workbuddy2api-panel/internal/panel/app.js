@@ -2404,6 +2404,9 @@ const CFG_MAP = {
   prompt_identity_override_text: ['prompt', 'identity_override_text'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
+  redact_enabled: ['features', 'redact_enabled'],
+  redact_words: ['features', 'redact_words'],
+  redact_allow: ['features', 'redact_allow'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
@@ -2582,6 +2585,8 @@ function collectConfig() {
       const raw = el.value.trim();
       // 覆盖型字段空串照发（见 CLEARABLE_CFG）；其余空 = 不下发。
       if (raw === '') v = CLEARABLE_CFG.has(name) ? '' : undefined;
+      // 出站双向脱敏词表（issue #378）：逗号 / 中文逗号 / 换行分隔，空串 = 显式清空。
+      else if (name === 'redact_words' || name === 'redact_allow') v = raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
       else if (name.endsWith('_hours')) {
         // 非法小时必须当场拦下（bug #15）：`9, 2x` 会得到 [9, NaN]，
         // JSON.stringify 把 NaN 变成 null，Go 反序列化 []int 时 null 保持零值 →
