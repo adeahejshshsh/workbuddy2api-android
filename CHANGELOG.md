@@ -1,5 +1,49 @@
 # 变更记录
 
+## 未发布（2026-12-16 上游同步 + 两个已拍板特性）
+
+> VERSION 仍为 1.35.29（未发版）。本段汇总 main 上本次连续合并的 PR #293–#302。
+
+### 同步上游新批次（`6cc16168..3e19b9d9`，25 条）
+
+- **网关/计费/媒体**（#293，对应 `8bc18819` / `4eddf465` / `8724bc4b` / `f9e1a25e` / `a00743c4` / `3cd9f52a`）：
+  SSE 终态 abort/aborted/error/network_error 记入 `finish_reason` 并归 `stream_error`；裸 HTTP 500 不罚号（`Bare500`）；
+  `WWW-Authenticate` 纳入刷新失败错误；余额聚合只统计积分包（CN + global，summary 与明细都按 `CapacityUnit` 过滤）；
+  媒体派发按「余额 − 本次预估 ≥ 保留线」选号（出图 7.3、视频 26/s）；出站 chat 体剔除 `store` / `prompt_cache_retention`；
+  `upstream.model_idle_timeout_seconds` 按模型/档位覆盖流空闲超时；媒体 14401 自动下线 30 分钟（按 realm）+ global 窄表媒体名单兜底。
+- **指纹跟版**（#294，`4065421a` / `277745e3`）：CN 5.13.1 / CLI 2.185.0、GL 5.12.5 / CLI 2.181.0；CN `/v2/report` 三元组同步
+  （61cd03a9… / 1796898248490；本仓 GL 仍共用 CN 三元组，既有口径）；`/v3/config` 两域带 `X-Requested-With: XMLHttpRequest` 并改三段 RPC UA；
+  签到族 UA 改为 Electron 浏览器全串。夹具 `official_v3config_head.txt` 与头序表同步。
+- **出站 prompt 双向脱敏**（#296，`a3123b8d`）：`features.redact_enabled`（默认 false）/ `redact_words` / `redact_allow`；
+  outbound messages 命中 API key / 私钥 / JWT / Bearer / URL 口令 / 口令赋值/自定义词 → `{{KIND_xxxxxxxx}}`；
+  流式（含跨 chunk 碎片、流尾 drain）与非流式 `Aggregate` 还原原值；原值只在内存；面板配置页可编辑，保存热生效。
+- **面板**（#295，`04d7ef63` / `efa0039f` / `25d2f84c` / `44f8f3df` / `c00df85c` / `b242c71a` / `1f1e9fa9` / `a81092f3`）：
+  分组/状态筛选空池守卫；状态筛选新增「已暂停选号」（非 ok 的 `auth_state` 原样保留）；到期提醒三档（已暂停仍计入日均、已禁用不可消耗）；
+  账号池多选 + 批量暂停/恢复 + 「只留已选，其余暂停」；状态色条移到多选框左侧；主题三态（跟随系统 → 浅色 → 深色）；
+  国际版签到启用（面板单号/组内签到/行内按钮不再按 realm 跳过，`ErrHardCredit` 文案更新）。
+- **请求记录思考档位**（#297，`cc8fb0c1` 语义）：上游该提交依赖未移植的 timing 观测；本仓从请求体/出站体解析
+  `reasoning_effort` 与 `reasoning_effort_requested` 写入事件；请求记录模型列标 `off`/生效档位，新增推理筛选（关闭思考 / 开启思考）。
+- **N/A**：`3e19b9d9` 改的是上游仓库自有 `scripts/autobot.py`，本仓没有该脚本。
+
+### 两个已拍板特性 + 旧 pending 清零
+
+- **① `/v1/responses` 有状态**（#298，`36a02a12` + `89100b05`）：进程内 `responsesStore`（24h TTL、512 条 / 64MiB 双上限）；
+  显式 `store=true` 或带 `previous_response_id` 才落库；链式回放展开历史（链深 64、回放上限 8MiB）；缺失回 404 `previous_response_not_found`；
+  子资源 `GET/DELETE /v1/responses/{id}`、`POST .../cancel`、`GET .../input_items`（分页）；网关生成 `resp_<24hex>`；
+  cancel 终态 409；单条 4MiB 在 begin 判；积分闸拒绝/异常/失败 discard 在途档案。
+- **② 浏览器 CORS**（#299，`c02ffb33` CORS 层 + `13884462`）：`ServeHTTP` 最前面写 `Access-Control-*`；
+  只认 localhost / 127.0.0.1 / ::1；`null` / `file://` / `app://` 仅在配置了 API Key 时放行；Allow-Headers 含
+  `anthropic-dangerous-direct-browser-access`；`/panel/*` 与 `/admin/*` 不回 CORS；预检 204。
+- **11‑-128 同号同 body 重发 + 大请求体图片整形**（#301，`67c18f5d`）：`IsAdvisoryBlock` / `isAdvisoryResponse`；
+  400 advisory 同号重发 2 次（400ms/800ms），耗尽后 400 `channel_verification_blocked`（不罚号/不解绑，hint 点名换号无用）；
+  `WB2A_SHAPE_MAX_BYTES` / `WB2A_SHAPE_MAX_IMAGES` 开启图片去重/限量/超预算丢最旧，丢光仍超 413；`/status` 暴露 `shape`。
+- **伪流式 pseudo_stream**（#302，`e1ab0e0a`）：`server.pseudo_stream` 默认 false；流式请求先聚合成功再 `SynthesizeStream`；
+  断流（`ErrStreamCut`）/空完成（`EmptyCompletion`）零内容阶段换号；`PseudoKeepalive` 喂活连接。
+- **加油站真机探针**（#300，`308e8fab`）：`zz_live_377_test.go`，`WB_PROBE_AUTHDIR` 未设自动跳过。
+
+测试：每批 `bash tests/run.sh all` 30/30 + `tests/android/check_*.py` 14/14；CORS、stateful responses、脱敏、伪流式、重发/整形、
+多选/过期三档均有新增用例；CI（含 official-head parity）全绿。
+
 ## v1.35.29（2026-12-14）
 
 ### 同步上游：导入前批次备份 + 整批回滚（`9847f2af` 的备份部分）
