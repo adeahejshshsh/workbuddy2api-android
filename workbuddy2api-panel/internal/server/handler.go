@@ -168,6 +168,10 @@ type Config struct {
 	// 关着时端点回 403、MCP 工具不出现在 tools/list 里，其它生成接口不受影响。
 	WatermarkStripEnabled bool
 
+	// Shape 大请求体图片整形（去重/限量/按预算丢最旧，见 shape.go）。
+	// 零值 = 关闭；启动时从 WB2A_SHAPE_* 读取（默认不设 = 完全维持现状）。
+	Shape ShapeOptions
+
 	// RepairDeferredToolArgs 实验特性：修复 DeferredToolCall 的残缺参数
 	// （features.repair_deferred_tool_args，默认关闭；启动时读取）。见
 	// internal/upstream/tool_arg_repair.go。只影响 function.name == DeferredToolCall
@@ -796,6 +800,8 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// credits_raw 才是快照」这个语义差别，于是又算回死钱。零回归只增键。
 		"credits":    h.poolCreditsSummary(),
 		"redis_mode": redisMode,
+		// shape 大请求体图片整形的累计计数（默认关闭；关闭时全 0）。只增键。
+		"shape": ShapeStats(),
 		// W5-03：at-rest 加密密钥来源（builtin/env/file），只暴露来源标识，
 		// **不含密钥本身**。builtin = 用的是公开源码里的固定密钥，等于「加密=混淆」，
 		// 运维/面板必须能一眼看到（面板据此显示红字）。
@@ -1639,6 +1645,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
 		return
+	}
+	// 大请求体图片整形（默认关闭，见 shape.go）：客户端每轮重发全部 base64 图时，
+	// 去重/限量/按预算丢最旧的图，避免会话每轮都撞上游请求体上限。
+	// 图丢光仍超预算才回 413——那是真该由人开新会话，网关不再硬塞。
+	if h.cfg.Shape.enabled() {
+		shaped, sres := shapeChatBody(body, h.cfg.Shape)
+		if sres.changed() {
+			log.Printf("INFO: [server] shaped body: %d -> %d bytes, images %d -> %d (deduped=%d dropped=%d evicted=%d)",
+				sres.BytesBefore, sres.BytesAfter, sres.ImagesBefore, sres.ImagesAfter,
+				sres.Deduped, sres.Dropped, sres.Evicted)
+		}
+		if sres.OverBudget {
+			writeOpenAIErrorHint(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+				fmt.Sprintf("request body is %d bytes even after dropping every image; the shaping budget is %d bytes (WB2A_SHAPE_MAX_BYTES) — start a new conversation or send fewer/smaller images", sres.BytesAfter, h.cfg.Shape.MaxBytes),
+				"history accumulates on the client and is resent every turn; a new conversation resets it, and raising WB2A_SHAPE_MAX_BYTES widens the budget")
+			return
+		}
+		body = shaped
 	}
 	var peek struct {
 		Stream bool   `json:"stream"`
@@ -2628,12 +2652,38 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		// 11‑-128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
+		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
+		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
+		//
+		// 为什么必须在这里（而不是靠上面的轮转）：这是请求/渠道级信号，换号只会
+		// 让下一个健康号撞同一堵墙。同号重发才能保住前缀缓存（同号 97–99% vs
+		// 换号 0–12%）。
+		resendAborted := false
+		for resend := 0; resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
+			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			delay := advisoryResendBase * time.Duration(resend+1)
+			log.Printf("WARN: [server] chat acct=%s model=%s: upstream advisory block (11‑-128), resend %d/%d in %s",
+				logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, resend+1, advisoryResendMax, delay)
+			if !sleepCtx(r.Context(), delay) {
+				resendAborted = true // 客户端已断连：别再拿这份 11‑-128 去罚号
+				break
+			}
+			attemptStarted = time.Now()
+			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		}
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
 		var uerr *upstream.Error
 		if errors.As(terr, &uerr) {
 			status = uerr.Status
+		}
+		if resendAborted {
+			st.outcome = reqlog.OutcomeInterrupted
+			failKeepBinding(acct.UID)
+			break
 		}
 		if uerr == nil && terr != nil {
 			// 客户端已断连（点停止 / 关页面 / 切网络）：这是**客户端行为**，与账号
@@ -2715,6 +2765,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			} else {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+			}
+			// 11‑-128「请求被拦截，请重新发送」：上面的重发预算已用完仍是拦截。
+			// 它是请求/渠道级反滥用暂停，不是账号故障——不冷却、不换号、不喂连败，
+			// 直接把上游原文回 400（客户端能看到「请重新发送」并自行决定是否重试该轮）。
+			if status == http.StatusBadRequest && upstream.IsAdvisoryBlock(string(respBody)) {
+				failKeepBinding(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "upstream blocked the request (channel verification, 11‑-128)"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "channel_verification_blocked", msg,
+					h.hintOf(upstream.ErrAccountFault, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				st.outcome = reqlog.OutcomeHTTPError
+				return
 			}
 			// ⭐ 模型降级（pool.model_fallback）：**仅 6004 模型级限流**触发。
 			//
