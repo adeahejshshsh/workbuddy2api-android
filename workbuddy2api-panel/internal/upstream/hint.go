@@ -224,6 +224,11 @@ func FrameKind(payload string) ErrKind {
 // isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=
 // model_param_invalid / msg 文案家族）。子串口径：hint 是补充说明非权威分类，
 // 宁宽勿漏。
+// IsModelParamInvalid 导出 11133 model_param_invalid 家族的 body 判定：11103（后端未启用）
+// 等也归 ErrModelParamInvalid，但只有 11133 家族已知会偶发（见 server 的 11133 同号重试），
+// 调用方用本函数区分「偶发可重试」与「确定性参数拒绝」。
+func IsModelParamInvalid(body string) bool { return isModelParamInvalid(body) }
+
 func isModelParamInvalid(body string) bool {
 	lower := strings.ToLower(body)
 	return codeMarker(lower, "11133") ||

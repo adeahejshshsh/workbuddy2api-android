@@ -478,6 +478,7 @@ func main() {
 		TTSEnabled:            cfg.Features.TTSEnabled,
 		ASREnabled:            cfg.Features.ASREnabled,
 		NarrationOff:          !cfg.Features.NarrationEnabled,
+		WebSearchOff:          !cfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !cfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: cfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
@@ -1086,6 +1087,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		TTSEnabled:            newCfg.Features.TTSEnabled,
 		ASREnabled:            newCfg.Features.ASREnabled,
 		NarrationOff:          !newCfg.Features.NarrationEnabled,
+		WebSearchOff:          !newCfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !newCfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: newCfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
@@ -1239,6 +1241,7 @@ func restartRequiredFields(prev, next map[string]any) []string {
 		"listen", "auth_dir", "state_file",
 		"upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds",
 		"upstream.user_agent",
+		"upstream.model_idle_timeout_seconds",
 		// 额度扫描的模型白名单只在装配期注入 scheduler（没有热改入口），改完要重启。
 		"pool.quota_scan_models", "pool.quota_scan_enabled",
 		// 以下字段在启动期被装配进 upstream.Client / server.Handler / auth 包级开关，
@@ -1276,11 +1279,64 @@ func restartRequiredFields(prev, next map[string]any) []string {
 	}
 	var out []string
 	for _, k := range keys {
-		if !reflect.DeepEqual(lookupDotted(prev, k), lookupDotted(next, k)) {
+		if !restartValueEqual(lookupDotted(prev, k), lookupDotted(next, k)) {
 			out = append(out, k)
 		}
 	}
 	return out
+}
+
+// restartValueEqual 语义比较两个 JSON 快照值：nil 与空切片 / 空 map 等价
+// （旧配置缺键或 null 反序列化 vs 面板提交 []/{} 不应误报「需重启」），
+// 其余递归比较。
+func restartValueEqual(a, b any) bool {
+	if a == nil || b == nil {
+		empty := func(v any) bool {
+			if v == nil {
+				return true
+			}
+			switch x := v.(type) {
+			case []any:
+				return len(x) == 0
+			case map[string]any:
+				return len(x) == 0
+			}
+			return false
+		}
+		return empty(a) && empty(b)
+	}
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok {
+			return false
+		}
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !restartValueEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok {
+			return false
+		}
+		if len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			w, ok := y[k]
+			if !ok || !restartValueEqual(v, w) {
+				return false
+			}
+		}
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // lookupDotted 按 "a.b.c" 路径取嵌套 map 里的值（缺失返回 nil）。

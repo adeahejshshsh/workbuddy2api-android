@@ -48,6 +48,9 @@ type Snapshot struct {
 	// 判据只能看「末条是工具结果 + 正文短」，而 agent 循环里正常收尾也长这样，
 	// 线上实测会把正常结尾当成截断、白打一次上游。需要时必须显式打开。
 	ToolOnlyRescue bool
+	// WebSearchOff 托管 web_search（客户端声明的服务端工具：网关探测→检索→注入）是否
+	// 被关闭（features.hosted_web_search_enabled 取反）。零值 = 开启。
+	WebSearchOff bool
 	// NarrationOff 预告式收尾救援是否被关闭（features.narration_enabled 取反）。
 	//
 	// 取反是为了让零值 = 开启：没接 livecfg 的裸用/测试路径不必初始化就保持既有行为。

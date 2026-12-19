@@ -77,6 +77,11 @@ func toolProbeFunction(name string) map[string]any {
 // 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
 // server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
 func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any) {
+	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
+	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
+	if h.loadLive().WebSearchOff {
+		return nil, nil
+	}
 	var obj map[string]any
 	if err := json.Unmarshal(chat, &obj); err != nil {
 		return nil, nil

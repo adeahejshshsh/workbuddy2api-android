@@ -391,6 +391,8 @@ func NewHandler(cfg Config) *Handler {
 	// 双协议共用端点：官方 Anthropic SDK 列模型走 x-api-key（与 messages 同一套），
 	// 只挂 Bearer 会让同一份密钥「能对话、列不出模型」。
 	h.mux.HandleFunc("GET /v1/models", h.withDualAuth(h.models))
+	// Codex 原生模型目录（issue #406）：{"models":[...]}，供 Codex 桌面端的 model_catalog_url 拉取。
+	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
 	h.mux.HandleFunc("GET /v1/capacity", h.withAuth(h.capacity))
 	h.mux.HandleFunc("GET /status", h.withAdminAuth(h.status))
 	if h.cfg.MetricsEnabled {
@@ -1965,6 +1967,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	slotWaited := false
 	// queueWaited 本次请求是否已经为 6020/6021 渠道排队等过一轮（见 ErrUpstreamBusy 分支）。
 	queueWaited := false
+	// paramInvalidRetried 本次请求是否已为 11133（模型供应商拒绝参数）同号重试过一次。
+	// 11133 的既定口径是请求级 fail-fast（同 body 换号也拒），但线上实测它也会偶发：
+	// 2026-12-18 postlook-client 会话 13:46:17 被 11133 拒，19s 后下一轮（236K 前缀与
+	// 3 张图完全相同）就成功了，且上游拒前已烧 7.4s（不像参数校验的秒拒）。故给一次
+	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
+	// 才按原样 400 透传。
+	paramInvalidRetried := false
+	// paramInvalidRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发重试：同号才能
+	// 保住账号级前缀缓存，换号就是几十万 token 的全量 miss）。
+	paramInvalidRetryUID := ""
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
 	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
 	var modelBlock pool.ModelBlockStatus
@@ -2458,7 +2470,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
 		// 换号预算用完时不再选新号：只走 acct==nil 的 fallback/429 出口。
-		if !accountBudgetSpent && stickyUID != "" {
+		if paramInvalidRetryUID != "" {
+			// 11133 偶发重试：钉死同号（不走 sticky / tried 路径）。该号若已不可用
+			// （冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回 nil，下面照常回落常规选号。
+			acct = h.cfg.Pool.PickByUIDForModel(paramInvalidRetryUID, curModel)
+			paramInvalidRetryUID = ""
+			if acct != nil && realm != "" && acct.Realm() != realm {
+				acct = nil
+			}
+		} else if !accountBudgetSpent && stickyUID != "" {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
 				// 粘性号在当前模型不可用或 realm 不符 → 降级到候选末位（不是解绑）。
@@ -2972,6 +2992,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// ErrClient → 全池轮转（每个健康号记一笔连败）+ 末端 503「没号」，
 			// 客户端还会对必然失败的请求无限重试。与 11101/11115/图片无效同哲学。
 			if kind == upstream.ErrModelParamInvalid {
+				// 11133 偶发：同号重试一次（见 paramInvalidRetried 注释）。
+				if upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
+					paramInvalidRetried = true
+					log.Printf("retry: model=%s acct=%s upstream 11133 model_param_invalid（疑似偶发），%s 后同号重试一次",
+						bareModel, acct.UID, paramInvalidRetryWait)
+					if !sleepCtx(r.Context(), paramInvalidRetryWait) {
+						break // 客户端已断连：不必再试
+					}
+					failKeepBinding(acct.UID)
+					paramInvalidRetryUID = acct.UID // 下一轮钉死同号（保住前缀缓存）
+					i--                             // 重试不消耗 MaxRotate 槽位
+					continue
+				}
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				failKeepBinding(acct.UID)
 				msg := briefBodyOr(string(respBody), "request parameters were rejected by the model provider")
