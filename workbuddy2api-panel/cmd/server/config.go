@@ -523,6 +523,15 @@ type Config struct {
 		// #273 实测被当成授权执行了 9 分钟工具调用）。不需要的部署关掉即可，关后行为
 		// 回到「模型说停就停」，同一请求不再多付一次整段 prompt。热生效。
 		NarrationEnabled bool `json:"narration_enabled"`
+
+		// HostedWebSearchEnabled 托管 web_search 的总开关（/v1/responses 的
+		// {"type":"web_search"} 与 /v1/messages 的 web_search_20250305），缺省 true。
+		//
+		// 开着时网关替客户端执行（探测→检索→结果注入），代价是每轮多一次非流式上游
+		// 调用——Codex 默认每轮都声明 web_search，不需要搜索的轮次等于双跑一遍、积分
+		// 翻倍、客户端首字被探测轮整段拖住（issue #396）。关掉后不探测不检索不注入，
+		// 直接按普通对话跑，模型靠自身知识回答。热生效（livecfg 快照，取反成 WebSearchOff）。
+		HostedWebSearchEnabled bool `json:"hosted_web_search_enabled"`
 	} `json:"features"`
 
 	Prompt struct {
@@ -823,6 +832,8 @@ func Default() *Config {
 	c.Features.SanitizeBlacklistFingerprints = true
 	// 预告式收尾救援缺省开启（issue #245 的长会话断写靠它）；agent 客户端可关（#273）。
 	c.Features.NarrationEnabled = true
+	// 托管 web_search 缺省开启（Claude Code / Codex 的联网能力靠它）；嫌探测轮太贵的可关（#396）。
+	c.Features.HostedWebSearchEnabled = true
 	c.Features.SanitizeBrandScope = "identity"
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。

@@ -33,6 +33,8 @@ func TestMain(m *testing.M) {
 	// 出口级退避同样归零（egress_backoff_test.go 会临时恢复真实值做阶梯断言）：
 	// 传输层失败用例默认会真睡 1s/2s/4s。
 	egressBackoffBase = 0
+	// 11133 偶发重试的等待同样置 0：否则每个 11133 用例要真睡 500ms。
+	paramInvalidRetryWait = 0
 	os.Exit(m.Run())
 }
 

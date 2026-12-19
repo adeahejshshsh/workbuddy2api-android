@@ -116,6 +116,11 @@ func egressBackoff(streak int, base time.Duration) time.Duration {
 // busyWaitCap 「等一个名额 / 等模型解封」这类等待的硬上限。
 var busyWaitCap = 10 * time.Second
 
+// paramInvalidRetryWait 11133（模型供应商拒绝参数）偶发拒绝的同号重试等待。
+// 上游拒绝前已烧数秒（非参数校验秒拒），隔一小会儿再打一次有机会换到正常节点；
+// 测试置 0 跳过真实等待（TestMain 已置）。
+var paramInvalidRetryWait = 500 * time.Millisecond
+
 // slotPoll 等在途名额的轮询间隔：名额是按请求收尾释放的，几十毫秒内必有一次，不必更密。
 const slotPoll = 50 * time.Millisecond
 

@@ -2013,6 +2013,9 @@ body.veil-open { overflow: hidden; }
               该敏感字段不在本页面表单里，保存面板配置后热生效。只有自动签发不可用或已关闭、且没有手工凭证时，
               才会回 503 <code>three_d_credential_missing</code>。自动签发开关需手工修改
               <code>features.three_d_auto_token</code> 并重启。</div>
+            <div class="switch"><span class="lb">托管 web_search（服务端联网）</span>
+              <input type="checkbox" name="hosted_web_search_enabled"></div>
+            <div class="hint">默认开启。开着时 /v1/responses 的托管 <code>web_search</code> 与 /v1/messages 的 <code>web_search</code> 服务端工具由网关执行（探测 → 检索 → 注入）：每轮先多打一次非流式上游，模型不需要搜索时这轮白跑一遍、积分多扣一次，客户端首字也被它整段拖住。关掉后不探测不检索，直接按普通对话跑（模型靠自身知识回答）。保存即热生效。</div>
             <div class="switch"><span class="lb">会话粘性路由</span>
               <input type="checkbox" name="session_sticky_enabled"></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
