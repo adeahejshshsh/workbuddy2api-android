@@ -1,6 +1,7 @@
 'use strict';
 /* ── 状态 ─────────────────────────────────────────────────────────── */
 const LS_KEY = 'wb2api.key', LS_THEME = 'wb2api.theme';
+const LS_NAV_COLLAPSED = 'wb2api.navCollapsed'; // 桌面侧栏收起（theme.js 首屏也读它）
 
 /* ── 访问密钥的存放（W3-04）───────────────────────────────────────────
    此前管理员密钥与下游客户端 key 共用同一槽位，明文写进 localStorage：面板 origin
@@ -153,6 +154,59 @@ applyTheme();
 const REQ_TIMEOUT_MS = 15000;
 const REQ_TIMEOUT_SLOW_MS = 120000;
 const SLOW_API_RE = /^(packages|models|model_probes|balance_history|usage|request_logs|logs\/export|config)(\?|$)/;
+/* ── 桌面侧栏收起（≥861px 图标栏） ──────────────────────────────────── */
+const navCollapseBtn = $('btnNavCollapse');
+const navEl = document.querySelector('.nav');
+const navSigEl = navEl ? navEl.querySelector('.sig') : null;
+function navCollapsed() {
+  return document.documentElement.classList.contains('nav-collapsed');
+}
+function navCollapseLabel(on) {
+  const text = on ? '展开侧栏' : '收起侧栏';
+  if (!navCollapseBtn) return;
+  navCollapseBtn.title = text;
+  navCollapseBtn.setAttribute('aria-label', text);
+  navCollapseBtn.setAttribute('aria-expanded', String(!on));
+}
+function navSigTitle() {
+  if (!navSigEl) return;
+  const state = $('navState') ? $('navState').textContent : '';
+  const ver = $('navVer') ? $('navVer').textContent : '';
+  const redis = $('navRedis') ? $('navRedis').textContent : '';
+  navSigEl.title = [state, ver, redis].filter(Boolean).join(' · ');
+}
+function setNavCollapsed(on, persist = true) {
+  document.documentElement.classList.toggle('nav-collapsed', !!on);
+  navCollapseLabel(!!on);
+  navSigTitle();
+  if (!persist) return;
+  try {
+    if (on) localStorage.setItem(LS_NAV_COLLAPSED, '1');
+    else localStorage.removeItem(LS_NAV_COLLAPSED);
+  } catch (e) { /* 隐私模式：收起状态只留本次会话 */ }
+}
+let navAnimTimer = null;
+function navMarkAnimating() {
+  if (typeof matchMedia !== 'function' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.documentElement.classList.add('nav-animating');
+  if (navAnimTimer) clearTimeout(navAnimTimer);
+  navAnimTimer = setTimeout(() => {
+    document.documentElement.classList.remove('nav-animating');
+    navAnimTimer = null;
+  }, 200);
+}
+if (navCollapseBtn) {
+  navCollapseBtn.onclick = () => {
+    navMarkAnimating();
+    setNavCollapsed(!navCollapsed());
+  };
+}
+(function initNavCollapsed() {
+  let stored = false;
+  try { stored = localStorage.getItem(LS_NAV_COLLAPSED) === '1'; } catch (e) { /* 隐私模式 */ }
+  setNavCollapsed(stored || navCollapsed(), false);
+})();
+
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
   const k = authKey();
@@ -532,11 +586,40 @@ function rateLimitRowsHtml(rows, now) {
   return html ? '<div class="rate-limits">' + html + '</div>' : '';
 }
 
+// 用量单位制：english（k/m/b，默认）或 zh（万/亿/万亿/亿亿）。
+let tokenUnitStyle = (() => {
+  try {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('wb2api.tokenUnit') === 'zh') ? 'zh' : 'english';
+  } catch (_) {
+    return 'english';
+  }
+})();
+const zhTokenUnits = [
+  { suffix: '亿亿', base: 1e16 },
+  { suffix: '万亿', base: 1e12 },
+  { suffix: '亿', base: 1e8 },
+  { suffix: '万', base: 1e4 },
+];
+
 function formatTokenCount(tokens) {
   if (tokens == null || tokens === '') return '—';
   const n = Number(tokens);
   if (!Number.isFinite(n) || n < 0) return '—';
   if (n < 1000) return String(Math.round(n));
+  if (typeof tokenUnitStyle !== 'undefined' && tokenUnitStyle === 'zh') {
+    let picked = null;
+    for (const u of zhTokenUnits) {
+      if (n >= u.base) { picked = u; break; }
+    }
+    if (!picked) return String(Math.round(n));
+    let v = Number((n / picked.base).toFixed(1));
+    const idx = zhTokenUnits.indexOf(picked);
+    if (idx > 0 && v >= 10000) {
+      picked = zhTokenUnits[idx - 1];
+      v = Number((n / picked.base).toFixed(1));
+    }
+    return v + picked.suffix;
+  }
   const units = [['k', 1e3], ['m', 1e6], ['b', 1e9]];
   let unit = units[0];
   for (const candidate of units) {
@@ -1030,6 +1113,24 @@ function checkinResultNote(r) {
   return { message: '签到成功' + gain + balance, severity: 'ok' };
 }
 
+function inFlightCell(s) {
+  const used = Number(s.in_flight || 0);
+  const max = Number(s.in_flight_max || 0);
+  const usedColor = used > 0 ? 'var(--ok)' : 'var(--ink)';
+  const usedHtml = '<span style="color:' + usedColor + '">' + used + '</span>';
+  if (max <= 0) {
+    return '<td class="num" data-label="在途" title="在途 ' + used + '（未设上限）">' + usedHtml + '</td>';
+  }
+  const full = used >= max;
+  const maxColor = full ? 'var(--bad)' : 'var(--ink-3)';
+  const tip = full
+    ? '在途 ' + used + ' / 上限 ' + max + ' —— 已触顶，该账号此刻不参与选号（等有请求完成后自动恢复）'
+    : '在途 ' + used + ' / 上限 ' + max;
+  return '<td class="num" data-label="在途" title="' + esc(tip) + '">' + usedHtml +
+    '<span style="color:var(--ink-3)"> / </span>' +
+    '<span style="color:' + maxColor + '">' + max + '</span></td>';
+}
+
 function renderAccounts(list) {
   const tb = $('accBody');
   lastAccountsList = Array.isArray(list) ? list : [];
@@ -1209,7 +1310,7 @@ function renderAccounts(list) {
       '<td data-label="状态">' + tag + note + rateLimits + renewNote + '</td>' +
       '<td class="cred" data-label="积分" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num" data-label="成功 / 失败">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
-      '<td class="num" data-label="在途">' + (s.in_flight || 0) + '</td>' +
+      inFlightCell(s) +
       '<td class="num usage-cell" data-label="用量" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
         '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
         '<span class="usage-item usage-total"><b>' + totalTok + '</b>' + totalTokUnit + '</span>' +
@@ -1346,6 +1447,7 @@ async function loadOverview(quiet) {
     $('navVer').textContent = 'v' + d.version;
     $('navRedis').textContent = d.redis_mode === 'upstash' ? 'Redis 镜像' : '本地内存';
     $('navState').textContent = d.healthy > 0 ? '服务正常' : (d.total ? '无可用账号' : '待添加账号');
+    if (typeof navSigTitle === 'function') navSigTitle();
     adminKeySet = d.admin_key_set;
     syncAdminKeyBar(d.admin_key_set);
     renderSecBars(d);
@@ -1471,6 +1573,30 @@ function bindPoolAction(id, path, label, okMsg) {
 }
 bindPoolAction('btnCheckinAll', 'checkin_all', '全部签到', '全部签到已开始，结果见日志');
 bindPoolAction('btnKeepaliveAll', 'keepalive_all', '全部保活', '全部保活已开始，结果见日志');
+// toggleTokenUnit 切换用量单位（英文 k/m/b ⇄ 中文 万/亿/万亿/亿亿）。
+function toggleTokenUnit() {
+  tokenUnitStyle = tokenUnitStyle === 'zh' ? 'english' : 'zh';
+  try { localStorage.setItem('wb2api.tokenUnit', tokenUnitStyle); } catch (_) {}
+  const btn = $('btnTokenUnit');
+  if (btn) btn.textContent = '单位：' + (tokenUnitStyle === 'zh' ? '中文' : '英文');
+  if (typeof lastAccountsList !== 'undefined' && lastAccountsList.length) renderAccounts(lastAccountsList);
+  if (typeof usageData !== 'undefined' && usageData && usageData.totals) {
+    try { renderUsage(usageData); } catch (_) {}
+  }
+  toast('用量单位已切换为' + (tokenUnitStyle === 'zh' ? '中文数量级（万/亿/万亿）' : '英文缩写（k/m/b）'), 'ok');
+}
+const btnTokenUnit = $('btnTokenUnit');
+if (btnTokenUnit) {
+  btnTokenUnit.textContent = '单位：' + (tokenUnitStyle === 'zh' ? '中文' : '英文');
+  btnTokenUnit.addEventListener('click', toggleTokenUnit);
+}
+const usStatsEl = $('usStats');
+if (usStatsEl && typeof usStatsEl.addEventListener === 'function') {
+  usStatsEl.addEventListener('click', ev => {
+    const card = ev.target && ev.target.closest ? ev.target.closest('[data-kpi-act]') : null;
+    if (card && card.dataset.kpiAct === 'tokenUnit') toggleTokenUnit();
+  });
+}
 bindPoolAction('btnTravelAll', 'travel_all', '旅行巡检', '旅行巡检已开始（含领养链路），结果见日志');
 bindPoolAction('btnActivityAll', 'activity_all', '活跃上报', '活跃上报已开始，结果见日志');
 
@@ -3774,6 +3900,13 @@ function copyText(text) {
 
 function fmtTok(n) {
   n = Number(n || 0);
+  if (typeof tokenUnitStyle !== 'undefined' && tokenUnitStyle === 'zh') {
+    if (n >= 1e16) return (n / 1e16).toFixed(2) + '亿亿';
+    if (n >= 1e12) return (n / 1e12).toFixed(2) + '万亿';
+    if (n >= 1e8) return (n / 1e8).toFixed(2) + '亿';
+    if (n >= 1e4) return (n / 1e4).toFixed(1) + '万';
+    return String(n);
+  }
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
@@ -3808,8 +3941,11 @@ function fmtModelRate(rate) {
 
 /* usKpi 用量页的指标卡。比账号池的 .stat 多两样：语义色轨（cls）与副标题（sub，
    放"占比 / 均速率"这类解释性数字）；bar 是卡片内的构成条 HTML，只有需要时才传。 */
-function usKpi(v, k, cls, sub, bar) {
-  return '<div class="kpi ' + (cls || '') + '">' +
+function usKpi(v, k, cls, sub, bar, act) {
+  const actAttr = act
+    ? ' data-kpi-act="' + esc(act) + '" style="cursor:pointer" title="点击切换单位（英文 / 中文数量级）"'
+    : '';
+  return '<div class="kpi ' + (cls || '') + '"' + actAttr + '>' +
     '<div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + '</div>' +
     (bar || '') +
@@ -3824,7 +3960,7 @@ function usMixBar(prompt, completion, total) {
   if (!t) return '';
   const pp = Math.max(0, Math.min(100, Number(prompt || 0) / t * 100));
   const pc = Math.max(0, Math.min(100, Number(completion || 0) / t * 100));
-  return '<span class="us-mix" title="prompt ' + pp.toFixed(1) + '% · completion ' + pc.toFixed(1) + '%">' +
+  return '<span class="us-mix" title="prompt（输入）' + pp.toFixed(1) + '% · completion（输出）' + pc.toFixed(1) + '%">' +
     '<i class="p" style="width:' + pp.toFixed(2) + '%"></i>' +
     '<i class="c" style="width:' + pc.toFixed(2) + '%"></i>' +
     '</span>';
@@ -4005,11 +4141,11 @@ function renderUsage(d) {
     usKpi(fmtTok(reqs), '请求数', 'c-accent',
       errs ? '其中失败 ' + errs + ' 次' : '全部成功') +
     usKpi(fmtTok(total), '总 token', 'c-accent',
-      'prompt ' + usPct(pt, total) + ' · completion ' + usPct(ct, total),
+      'prompt（输入）' + usPct(pt, total) + ' · completion（输出）' + usPct(ct, total),
       '<div class="kbar"><i style="width:' + pctW(pt) + ';background:var(--accent)"></i>' +
-      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>') +
-    usKpi(fmtTok(pt), 'prompt', 'c-soft', '占比 ' + usPct(pt, total)) +
-    usKpi(fmtTok(ct), 'completion', 'c-ok', '占比 ' + usPct(ct, total)) +
+      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>', 'tokenUnit') +
+    usKpi(fmtTok(pt), 'prompt（输入）', 'c-soft', '占比 ' + usPct(pt, total)) +
+    usKpi(fmtTok(ct), 'completion（输出）', 'c-ok', '占比 ' + usPct(ct, total)) +
     usKpi(String(errs), '失败尝试', errs ? 'c-warn' : 'c-mute',
       okRate == null ? '—' : (errs ? '成功率 ' + okRate.toFixed(1) + '%' : '成功率 100%')) +
     usKpi(fmtMs(t.avg_latency_ms), '平均延迟', 'c-soft',
@@ -4049,6 +4185,7 @@ function renderUsage(d) {
   renderUsageDim();
   renderCreditDim();
   renderUsageChart(usageData.series || []);
+  renderUsageSpeedChart(usageData.series || []);
   renderUsageHours(usageData.series || []);
 }
 
@@ -4311,8 +4448,8 @@ function renderUsageChart(series) {
     //     把它当整图的说明，于是**所有柱子都显示最后一条数据**（issue #128 的
     //     「细节数据好像所有柱状图都相同」）。
     //   - 两个 rect（prompt/completion 堆叠）共用一个 <title>，悬停任一段都是同一份明细。
-    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt / ' +
-           fmtTok(p.ct) + ' completion / ' + p.req + ' 次</title>';
+    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt（输入）/ ' +
+           fmtTok(p.ct) + ' completion（输出）/ ' + p.req + ' 次</title>';
     if (hP > 0) out += '<rect class="usbar" x="' + x.toFixed(2) + '" y="' + (yBase - hP).toFixed(2) +
       '" width="' + bw.toFixed(2) + '" height="' + hP.toFixed(2) +
       '" fill="url(#usGradP)"' + (hC > 0 ? '' : ' rx="1.5"') + '/>';
@@ -4369,10 +4506,12 @@ function renderUsageChart(series) {
     prevDay = d;
   }
 
-  // 命中率曲线：右轴 0-100%，断开处不连线（见上）。
+  // 命中率曲线：右轴 50-100%，断开处不连线（见上）。
   if (hasHit) {
-    for (const pct of [0, 50, 100]) {
-      const y = PT + ih - ih * (pct / 100);
+    const RATE_MIN = 0.5;
+    const yRate = r => PT + ih - ih * ((r - RATE_MIN) / (1 - RATE_MIN));
+    for (const pct of [50, 75, 100]) {
+      const y = yRate(pct / 100);
       out += '<text class="tk" x="' + (W - PR + 4) + '" y="' + (y + 3.5).toFixed(1) + '">' + pct + '%</text>';
     }
     let seg = [];
@@ -4382,11 +4521,129 @@ function renderUsageChart(series) {
     };
     for (const p of pts) {
       if (p.rate === null) { flush(); continue; }
-      const x = xOf(p.t).toFixed(1), y = (PT + ih - ih * p.rate).toFixed(1);
-      out += '<circle class="hitdot" cx="' + x + '" cy="' + y + '" r="2"/>';
+      const clamped = Math.max(RATE_MIN, p.rate);
+      const x = xOf(p.t).toFixed(1), y = yRate(clamped).toFixed(1);
+      out += '<circle class="hitdot" cx="' + x + '" cy="' + y + '" r="1.4"/>';
       seg.push(x + ',' + y);
     }
     flush();
+  }
+
+  out += '</svg>';
+  host.innerHTML = out;
+}
+
+function renderUsageSpeedChart(series) {
+  const host = $('usSpeedChart');
+  if (!host) return;
+  const pts = [];
+  for (const p of series) {
+    const t = parsePointTime(p);
+    if (t === null) continue;
+    const r = Number(p.avg_tokens_per_second || 0);
+    pts.push({ t, scope: p.scope, raw: p.t, rate: r > 0 ? r : null, req: Number(p.requests || 0) });
+  }
+  const note = $('usSpeedNote');
+  if (!pts.length) {
+    host.innerHTML = '<div class="us-empty">暂无用量数据。</div>';
+    if (note) note.textContent = '—';
+    return;
+  }
+  const valid = pts.filter(p => p.rate !== null);
+  if (!valid.length) {
+    host.innerHTML = '<div class="us-empty">暂无速率样本（只有流式且能测到首帧→末帧的请求才计入）。</div>';
+    if (note) note.textContent = '—';
+    return;
+  }
+
+  const W = 1200, H = 160, PL = 58, PR = 14, PT = 16, PB = 28;
+  const iw = W - PL - PR, ih = H - PT - PB;
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const span = Math.max(1, t1 - t0);
+
+  let peak = valid[0];
+  let sum = 0;
+  for (const p of valid) {
+    sum += p.rate;
+    if (p.rate > peak.rate) peak = p;
+  }
+  const avg = sum / valid.length;
+  const max = Math.max(1, peak.rate * 1.08);
+  if (note) {
+    note.textContent =
+      valid.length + ' 个样本点 · 峰值 ' + fmtRate(peak.rate) + ' @ ' + fmtTokTimeLabel(peak) +
+      ' · 均值 ' + fmtRate(avg);
+  }
+
+  const xOf = t => PL + (t - t0) / span * iw;
+  const yOf = v => PT + ih - ih * (v / max);
+
+  let out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" preserveAspectRatio="xMidYMid meet">';
+
+  // y 轴网格 + 刻度（单位 tok/s，标在刻度值上）
+  for (let i = 0; i <= 4; i++) {
+    const y = PT + ih - (ih * i / 4);
+    out += '<line class="gl" x1="' + PL + '" y1="' + y.toFixed(1) + '" x2="' + (W - PR) +
+           '" y2="' + y.toFixed(1) + '"/>';
+    out += '<text class="tk" x="' + (PL - 6) + '" y="' + (y + 3.5).toFixed(1) +
+           '" text-anchor="end">' + Math.round(max * i / 4) + '</text>';
+  }
+
+  // 均值虚线（与 Token 图同语言：虚线 = 参考线）
+  if (avg > 0 && avg < max) {
+    const y = yOf(avg);
+    out += '<line class="avg" x1="' + PL + '" y1="' + y.toFixed(1) + '" x2="' + (W - PR) +
+           '" y2="' + y.toFixed(1) + '"/>';
+    out += '<text class="tk-avg" x="' + (PL + 5) + '" y="' + (y - 4).toFixed(1) +
+           '" text-anchor="start">均值 ' + fmtRate(avg) + '</text>';
+  }
+
+  // 折线：无观测处断开（不跨空档连线），每点小圆点带 <title> 悬停看明细。
+  // 用 smoothPath（Fritsch–Carlson 单调保形，和余额图同一套）而不是 polyline：
+  // 72 个点铺 1200px 每点 16px，折线拐角会看起来"尖"；单调保形保证极值点
+  // 切线=0 → 峰值不被削、也不出现过冲（不会把真实跳变画小或画大）。
+  let seg = [];
+  const flush = () => {
+    if (seg.length > 1) out += '<path class="speedline" d="' + smoothPath(seg) + '"/>';
+    seg = [];
+  };
+  for (const p of pts) {
+    if (p.rate === null) { flush(); continue; }
+    const x = Number(xOf(p.t).toFixed(1)), y = Number(yOf(p.rate).toFixed(1));
+    seg.push({ x: x, y: y });
+    out += '<circle class="speeddot" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="1.8"><title>' +
+           esc(p.raw) + '  ' + fmtRate(p.rate) + ' / ' + p.req + ' 次</title></circle>';
+  }
+  flush();
+
+  // 峰值标注
+  {
+    const px = xOf(peak.t), py = yOf(peak.rate);
+    const anchor = px > W - PR - 90 ? 'end' : 'middle';
+    out += '<text class="tk-peak" x="' + Math.max(PL, Math.min(W - PR, px)).toFixed(1) +
+           '" y="' + Math.max(10, py - 5).toFixed(1) + '" text-anchor="' + anchor + '">峰值 ' +
+           fmtRate(peak.rate) + '</text>';
+  }
+
+  out += '<line class="ax" x1="' + PL + '" y1="' + (PT + ih) + '" x2="' + (W - PR) + '" y2="' + (PT + ih) + '"/>';
+
+  // x 轴刻度：与上图相同口径（6 个位置取最近的实际点）
+  const TICKS = Math.min(6, pts.length);
+  const usedLabel = new Set();
+  for (let k = 0; k < TICKS; k++) {
+    const target = t0 + span * (TICKS === 1 ? 0.5 : k / (TICKS - 1));
+    let bi = 0, best = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(pts[i].t - target);
+      if (d < best) { best = d; bi = i; }
+    }
+    if (usedLabel.has(bi)) continue;
+    usedLabel.add(bi);
+    const p = pts[bi];
+    const cx = xOf(p.t);
+    const anchor = cx < PL + 14 ? 'start' : (cx > W - PR - 14 ? 'end' : 'middle');
+    out += '<text class="tk" x="' + Math.max(PL, Math.min(W - PR, cx)).toFixed(1) +
+           '" y="' + (PT + ih + 15) + '" text-anchor="' + anchor + '">' + esc(fmtTokTimeLabel(p)) + '</text>';
   }
 
   out += '</svg>';
@@ -5399,7 +5656,9 @@ function renderBalanceChart(series) {
     const dead = bhIsDead(s);
     const color = bhColorOf(s.uid, dead ? 0 : liveIdx++, dead);
     colorOf.set(s.uid, color);
-    const pts = s.points.map(p => ({ x: X(Number(p.t) * 1000), y: Y(Number(p.c)), c: Number(p.c), t: Number(p.t) * 1000, g: p.d }));
+    // 先降采样再算坐标/画曲线：保留桶内极值，尖峰不丢。
+    const rawPts = decimate(s.points, Math.max(80, Math.round(iw / 3)));
+    const pts = rawPts.map(p => ({ x: X(Number(p.t) * 1000), y: Y(Number(p.c)), c: Number(p.c), t: Number(p.t) * 1000, g: p.d }));
     // 平滑 <path>（monotone，不过冲 —— 见 smoothPath 注释）+ 统一线宽/线帽。
     // 线宽按**本图系列数**取档，两处折线共用同一函数，风格不会各走各的。
     out += '<path fill="none" stroke="' + color + '" stroke-width="' + lineWidthFor(rows.length) +
@@ -5984,6 +6243,39 @@ function lineWidthFor(n) {
 
    边界：点数 <2 退回直线（无插值意义）；点数 ==2 直接给一条线段
    （两点之间任何"平滑"都是凭空造的弧度）。 */
+// decimate 按目标点数降采样，**每个桶保留首/尾/极值**。
+//
+// 为什么需要：采样是 30 分钟一点，30 天 = 1434 点；画布约 1700px，每点只占 1.19px。
+// 控制点比像素还密，贝塞尔曲线根本展不开 —— 平滑算法（Fritsch–Carlson）本身是对的，
+// 但输入密度超过显示能力，视觉上依然是锯齿。降采样后每点有 3px 以上空间，曲线才成形。
+//
+// 为什么不是「每隔 N 个取一个」：那样会**削掉尖峰**——余额突然暴涨/暴跌恰好落在被跳过
+// 的点上就看不见了。余额图的价值恰恰在「异常的跳变」，丢尖峰等于丢信息。
+// 故每桶保留首点、尾点、以及桶内最大/最小两个极值点。
+//
+// 顶点数上限 = 桶数 × 4（首尾各一 + 两极值），故实际返回 ≤ maxPts×4/2 量级；
+// 传入的 maxPts 按画布宽度/3 估，结果通常落在期望区间内。
+function decimate(pts, maxPts) {
+  if (!pts || pts.length <= maxPts || maxPts < 4) return pts;
+  const bucket = pts.length / maxPts;
+  const out = [];
+  for (let i = 0; i < pts.length; i += bucket) {
+    const seg = pts.slice(i, Math.min(pts.length, Math.ceil(i + bucket)));
+    if (!seg.length) break;
+    const first = seg[0], last = seg[seg.length - 1];
+    let mn = first, mx = first;
+    for (const p of seg) {
+      if (p.c < mn.c) mn = p;
+      if (p.c > mx.c) mx = p;
+    }
+    out.push(first);
+    // 极值点自己就是首尾时不重复 push（避免同点画两次导致切线退化）。
+    if (mn !== first && mn !== last) out.push(mn);
+    if (mx !== first && mx !== last && mx !== mn) out.push(mx);
+    if (last !== first) out.push(last);
+  }
+  return out;
+}
 function smoothPath(pts) {
   if (!pts || pts.length < 2) return '';
   if (pts.length === 2) {

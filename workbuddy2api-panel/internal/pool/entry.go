@@ -205,7 +205,9 @@ type Status struct {
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	DegradeUntil     time.Time `json:"degrade_until,omitempty"` // 连败降权截止（非零且未过 = 降权中）
 	// 运行态（不持久化）：在途请求数 + 熔断器状态。
-	InFlight     int       `json:"in_flight"`
+	InFlight int `json:"in_flight"`
+	// InFlightMax 单账号在途上限（按 realm 分档，见 inFlightLimit）。0/负 = 不限。
+	InFlightMax  int       `json:"in_flight_max"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
 }
@@ -715,13 +717,13 @@ type stateAccount struct {
 	CreditsTotal int64 `json:"credits_total,omitempty"`
 	// CreditsKnown 余额是否曾被权威接口确认过（审查 C5-10）。omitempty + 恢复侧
 	// 「false 时回落 credits_total > 0」保证旧 state.json 逐字节兼容。
-	CreditsKnown bool   `json:"credits_known,omitempty"`
+	CreditsKnown bool `json:"credits_known,omitempty"`
 	// DailyCreditSpent / DailyCreditDay 当日累计实扣积分与所属自然日（见 entry.dailySpent）。
 	// 只落当天，跨天的旧账不写不恢复——重启不该把昨天的用量带进今天。
 	DailyCreditSpent float64 `json:"daily_credit_spent,omitempty"`
 	DailyCreditDay   string  `json:"daily_credit_day,omitempty"`
-	Remark       string `json:"remark,omitempty"` // 运维备注（上游 PR #178）
-	Group        string `json:"group,omitempty"`  // 运维分组标签（issue #159）
+	Remark           string  `json:"remark,omitempty"` // 运维备注（上游 PR #178）
+	Group            string  `json:"group,omitempty"`  // 运维分组标签（issue #159）
 	// ModelRules 该账号挂的模型规则 id（持久化；规则本体在 stateFile.ModelRules）。
 	ModelRules   []string  `json:"model_rules,omitempty"`
 	Disabled     bool      `json:"disabled"`

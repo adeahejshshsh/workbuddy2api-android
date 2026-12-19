@@ -23,4 +23,14 @@
     ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
     : saved;
   document.documentElement.setAttribute('data-theme', eff);
+
+  /* 侧栏收起状态同样在首帧前恢复，避免刷新时先按展开渲染再收起闪一下。
+     键名与 app.js 的 LS_NAV_COLLAPSED 保持一致；隐私模式/存储禁用按默认展开。 */
+  try {
+    if (localStorage.getItem('wb2api.navCollapsed') === '1') {
+      document.documentElement.classList.add('nav-collapsed');
+    }
+  } catch (e) {
+    /* 读不到存储：默认展开 */
+  }
 })();
