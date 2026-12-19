@@ -155,3 +155,36 @@ func TestResponsesReasoningOnlyFailsOnlyAfterRescue(t *testing.T) {
 		t.Fatalf("客户端应看到救援段正文:\n%s", s)
 	}
 }
+
+// TestChatSkipsReasoningOnlyStopForUserDeliveryTool 声明了 SendToUser 的会话在 finish=stop + 0B 正文时
+// 属于合法静默结束，不触发 starved 关思考重发；但真正的 finish=length 零正文截断仍照常救援。
+func TestChatSkipsReasoningOnlyStopForUserDeliveryTool(t *testing.T) {
+	reqBody := `{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"reasoning_effort":"high",` +
+		`"tools":[{"type":"function","function":{"name":"SendToUser","parameters":{"type":"object"}}}],` +
+		`"messages":[{"role":"user","content":"巡检一次"}]}`
+
+	upStop, reqsStop := fakeContinueUpstream(t, func(int) (int, string) { return 200, testSeg2Text })
+	rStop := newContinueReaderWithFloor(context.Background(), upStop,
+		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
+		[]byte(reqBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segReasoningOnlyStop)), 8192)
+	if _, err := io.ReadAll(rStop); err != nil {
+		t.Fatalf("read stop: %v", err)
+	}
+	if len(*reqsStop) != 0 {
+		t.Fatalf("SendToUser 静默 stop 不应触发 starved 重发，实际 %d 次", len(*reqsStop))
+	}
+
+	segLength := `data: {"id":"c10","choices":[{"index":0,"delta":{"reasoning_content":"想了一下"}}]}` + "\n\n" +
+		`data: {"id":"c10","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":4096,"completion_thinking_tokens":4096,"total_tokens":4196}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	upLen, reqsLen := fakeContinueUpstream(t, func(int) (int, string) { return 200, testSeg2Text })
+	rLen := newContinueReaderWithFloor(context.Background(), upLen,
+		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
+		[]byte(reqBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segLength)), 8192)
+	if _, err := io.ReadAll(rLen); err != nil {
+		t.Fatalf("read length: %v", err)
+	}
+	if len(*reqsLen) != 1 {
+		t.Fatalf("SendToUser 遇到真实 finish=length 零正文仍应救援 1 次，实际 %d 次", len(*reqsLen))
+	}
+}

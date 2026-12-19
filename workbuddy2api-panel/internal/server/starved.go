@@ -174,7 +174,8 @@ func bodySetsOutputLimit(body []byte) bool {
 // 只认「有思考、正文 0、没工具分片」：三者缺一就可能是合法形态（真·空回复、
 // 工具轮），不猜。
 func (r *continueReader) emptiedByThinking() bool {
-	return r.finish == "stop" && r.text.Len() == 0 && r.reason.Len() > 0 && !r.toolSeen
+	return r.finish == "stop" && r.text.Len() == 0 && r.reason.Len() > 0 && !r.toolSeen &&
+		!bodyDeclaresUserDeliveryTool(r.body)
 }
 
 func (r *continueReader) tryStarvedRetry() bool {

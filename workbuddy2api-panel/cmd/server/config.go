@@ -515,6 +515,10 @@ type Config struct {
 		// 打开后还要过 toolOnlyLooksFinished 的语义闸门（末句在预告下一步才救，
 		// 见 internal/server/toolonly.go；此前的 server.toolIntentTail 已不存在）。
 		ToolOnlyRescue bool `json:"tool_only_rescue"`
+		// ToolOnlyEnabled 上游新键 features.toolonly_enabled（上游缺省 true）。
+		// 本仓保留自有开关 tool_only_rescue（缺省关）作为默认口径；此键显式 true 时
+		// 同样打开安全续写（与 tool_only_rescue 取或），供上游配置直接沿用。
+		ToolOnlyEnabled bool `json:"toolonly_enabled,omitempty"`
 		// NarrationEnabled 预告式收尾救援的总开关（「……：」「我将…」这类停在半句上就结束
 		// 的回复，网关补发一次续写），缺省 **true**。
 		//

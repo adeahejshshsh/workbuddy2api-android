@@ -482,7 +482,7 @@ func main() {
 		LoginBindOff:          !cfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: cfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
-		ToolOnlyRescue:        cfg.Features.ToolOnlyRescue, // 本仓新增
+		ToolOnlyRescue:        cfg.Features.ToolOnlyRescue || cfg.Features.ToolOnlyEnabled, // 本仓开关 + 上游 toolonly_enabled 兼容
 		RecordClientInfo:      cfg.Logging.RequestClientInfo,
 		RecordContext:         cfg.Logging.RequestArchiveContext,
 		HiddenModels:          livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
@@ -682,7 +682,7 @@ func main() {
 		ASREnabled:                    cfg.Features.ASREnabled,
 		ThreeDEnabled:                 cfg.Features.ThreeDEnabled,
 		EmbeddingsEnabled:             cfg.Features.EmbeddingsEnabled,
-		ToolOnlyRescue:                cfg.Features.ToolOnlyRescue,
+		ToolOnlyRescue:                cfg.Features.ToolOnlyRescue || cfg.Features.ToolOnlyEnabled,
 		Tasks:                         sch,
 		GrowthRunner:                  pn.RunGrowthQueueOnce,
 		Audit:                         auditLog,
@@ -1091,7 +1091,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		LoginBindOff:          !newCfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: newCfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
-		ToolOnlyRescue:        newCfg.Features.ToolOnlyRescue,
+		ToolOnlyRescue:        newCfg.Features.ToolOnlyRescue || newCfg.Features.ToolOnlyEnabled,
 		RecordClientInfo:      newCfg.Logging.RequestClientInfo,
 		RecordContext:         newCfg.Logging.RequestArchiveContext,
 		// review #3：这两个表是 handler 每次请求从 live 快照读的，漏填等于「保存任意

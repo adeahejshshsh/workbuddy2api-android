@@ -486,6 +486,10 @@ func (r *continueReader) tryNarrationRetry() bool {
 	if narrationTailStructurallyOpen(txt) && r.narrationTries >= 1 {
 		return r.skip("narration", "structural_retry_cap")
 	}
+	// 声明了 SendToUser 的外发消息型 Agent 自主管理送达与静默回合，不追加合成 user 续写指令。
+	if bodyDeclaresUserDeliveryTool(r.body) {
+		return r.skip("narration", "user_delivery_tool")
+	}
 	declared, toolTurn := bodyToolShape(r.body)
 	if !declared || !toolTurn {
 		return r.skip("narration", "no_tool_history")

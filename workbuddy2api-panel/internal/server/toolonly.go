@@ -30,6 +30,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"log"
@@ -180,6 +181,39 @@ func lastMessageIsToolResult(body []byte) bool {
 	return last.Role == "tool" || last.ToolCallID != ""
 }
 
+// bodyDeclaresUserDeliveryTool 报告请求体的 tools 声明中是否包含显式外发消息工具（SendToUser）。
+//
+// 这类 Agent 协议（如 Grok Bot / Sand Harness）规定：普通助手正文对用户不可见，
+// 只有显式调用 SendToUser 才算送达；同时允许定时巡检等静默回合在零正文或无变化短收尾时
+// 直接结束（不调用 SendToUser）。因此：
+//   - 正文结束后末尾仍可能是 SendToUser 或工具的 tool_result；
+//   - 在上下文末尾追加合成的 role=user 续写指令会破坏其静默契约，或诱发额外 SendToUser；
+//   - 若某回合确实需要继续，客户端自身的 turn-continuity 会处理。
+//
+// 只认精确工具名 "SendToUser"，且仅检查结构化 tools 数组（不扫 messages 正文，避免误判）。
+func bodyDeclaresUserDeliveryTool(body []byte) bool {
+	if !bytes.Contains(body, []byte("SendToUser")) {
+		return false
+	}
+	var obj struct {
+		Tools []struct {
+			Name     string `json:"name"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if json.Unmarshal(body, &obj) != nil {
+		return false
+	}
+	for _, t := range obj.Tools {
+		if t.Function.Name == "SendToUser" || t.Name == "SendToUser" {
+			return true
+		}
+	}
+	return false
+}
+
 // tryToolOnlyRescue 安全续写：只采纳工具调用，正文一律丢弃。
 //
 // **缺省关闭**（features.tool_only_rescue）：只有「末条是工具结果 + 正文短」这一条
@@ -232,6 +266,11 @@ func (r *continueReader) tryToolOnlyRescue() bool {
 	// 尾部落在预告符上：交给 narration（那条会把正文接上去，比这里更合适）。
 	if narrationTailSuspends(r.text.String()) {
 		return r.skip("toolonly", "tail_suspends")
+	}
+	// 声明了 SendToUser 的外发消息型 Agent（如 Sand Harness）有自己的送达与静默语义，
+	// 网关不向其对话追加合成 user 续写指令。
+	if bodyDeclaresUserDeliveryTool(r.body) {
+		return r.skip("toolonly", "user_delivery_tool")
 	}
 	declared, toolTurn := bodyToolShape(r.body)
 	if !declared || !toolTurn {
