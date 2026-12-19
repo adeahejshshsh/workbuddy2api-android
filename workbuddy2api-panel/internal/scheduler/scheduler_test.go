@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -856,5 +858,102 @@ func TestPausedStillTravels(t *testing.T) {
 	s.RunTravelNow()
 	if got := f.travelCalls.Load(); got != 2 {
 		t.Errorf("travel status calls=%d want 2（u1 + 暂停号 u2 照常旅行）", got)
+	}
+}
+
+// ── 积分到期主动提醒（本仓按 CreditsEarliestExpiry 最早批次适配）────────────────
+
+func creditExpiryNow() time.Time {
+	n := cst.Now()
+	return time.Date(n.Year(), n.Month(), n.Day(), 9, 30, 0, 0, cst.Loc)
+}
+
+func creditExpiryDay(now time.Time, add int) string {
+	return cst.Day(now.Add(time.Duration(add) * 24 * time.Hour))
+}
+
+func creditExpiryPool(t *testing.T, uid, date string, remain int64) *pool.Pool {
+	t.Helper()
+	pl := pool.New("")
+	pl.Add(&auth.Auth{UID: uid, AccessToken: "at-" + uid, RefreshToken: "rt-" + uid,
+		ExpiresAt: time.Now().Add(24 * time.Hour).Unix()})
+	exp, err := time.ParseInLocation("2006-01-02 15:04", date+" 12:00", cst.Loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl.SetCreditsDetailed(uid, 100, 100, 0, exp, remain)
+	return pl
+}
+
+func TestCreditExpiryReminderWindowAndSameDayDedupe(t *testing.T) {
+	now := creditExpiryNow()
+	pl := pool.New("")
+	for _, u := range []struct {
+		uid    string
+		date   string
+		remain int64
+	}{
+		{"u1", creditExpiryDay(now, 2), 50},
+		{"u2", creditExpiryDay(now, 5), 30},
+	} {
+		pl.Add(&auth.Auth{UID: u.uid, AccessToken: "at-" + u.uid, RefreshToken: "rt-" + u.uid,
+			ExpiresAt: time.Now().Add(24 * time.Hour).Unix()})
+		exp, _ := time.ParseInLocation("2006-01-02 15:04", u.date+" 12:00", cst.Loc)
+		pl.SetCreditsDetailed(u.uid, 100, 100, 0, exp, u.remain)
+	}
+	var got []string
+	s := schedFor(Config{Pool: pl, Notifier: func(m string) { got = append(got, m) }})
+	if n := s.checkCreditExpiryReminders(now); n != 1 {
+		t.Fatalf("首轮提醒批次=%d，应只提醒窗口内的 1 个", n)
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "还剩 2 天") || !strings.Contains(got[0], "50 积分") {
+		t.Fatalf("通知内容不对：%v", got)
+	}
+	if n := s.checkCreditExpiryReminders(now.Add(2 * time.Hour)); n != 0 || len(got) != 1 {
+		t.Fatalf("同一天第二次提醒批次=%d 通知条数=%d，应为 0/1", n, len(got))
+	}
+}
+
+func TestCreditExpiryReminderCapsAtThreePerBatch(t *testing.T) {
+	now := creditExpiryNow()
+	pl := creditExpiryPool(t, "u1", creditExpiryDay(now, 2), 10)
+	var sent int
+	s := schedFor(Config{Pool: pl, Notifier: func(string) { sent++ }})
+	for d := -1; d <= 2; d++ {
+		s.checkCreditExpiryReminders(now.Add(time.Duration(d) * 24 * time.Hour))
+	}
+	if sent != 3 {
+		t.Fatalf("通知条数=%d，同一批次最多 3 次，应为 3", sent)
+	}
+}
+
+func TestCreditExpiryReminderWaitsUntilNine(t *testing.T) {
+	now := creditExpiryNow()
+	pl := creditExpiryPool(t, "u1", creditExpiryDay(now, 1), 10)
+	var sent int
+	s := schedFor(Config{Pool: pl, Notifier: func(string) { sent++ }})
+	early := time.Date(now.Year(), now.Month(), now.Day(), 8, 59, 0, 0, cst.Loc)
+	if n := s.checkCreditExpiryReminders(early); n != 0 || sent != 0 {
+		t.Fatalf("09:00 前提醒批次=%d 通知条数=%d，应为 0/0", n, sent)
+	}
+	if n := s.checkCreditExpiryReminders(now); n != 1 || sent != 1 {
+		t.Fatalf("09:00 后提醒批次=%d 通知条数=%d，应为 1/1", n, sent)
+	}
+}
+
+func TestCreditExpiryReminderPersistsAcrossRestart(t *testing.T) {
+	now := creditExpiryNow()
+	file := filepath.Join(t.TempDir(), "credit-reminders.json")
+	pl := creditExpiryPool(t, "u1", creditExpiryDay(now, 1), 10)
+	s := schedFor(Config{Pool: pl, CreditReminderFile: file})
+	if n := s.checkCreditExpiryReminders(now); n != 1 {
+		t.Fatalf("首轮提醒批次=%d，应为 1", n)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("记账未落盘：%v", err)
+	}
+	s2 := schedFor(Config{Pool: pl, CreditReminderFile: file})
+	if n := s2.checkCreditExpiryReminders(now.Add(time.Hour)); n != 0 {
+		t.Fatalf("重启后同一天提醒批次=%d，应为 0（记账应已落盘）", n)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -51,6 +52,22 @@ type Source interface {
 	WAFActive() bool
 }
 
+// PoolPctSource 是可选能力：数据源未实现时 pool_pct_high 规则自动跳过。
+type PoolPctSource interface {
+	PoolPctRows() []PoolPctRow
+}
+
+// PoolPctRow 是一个模型行的额度池使用率采样。
+type PoolPctRow struct {
+	Model           string // 模型全名，如 cn:deepseek-v4.1-flash
+	Pct             float64
+	UsedTokens      int64
+	QuotaTokens     int64
+	WindowSec       int64
+	LimitedAccounts int
+	ResetAt         string
+}
+
 type Config struct {
 	Enabled          bool
 	WebhookURL       string
@@ -66,6 +83,9 @@ type Config struct {
 	ClearTicks       int
 	SendResolve      bool
 	ServiceName      string
+	// PoolPctThreshold <= 0 关闭 pool_pct_high；PoolPctModels 为空 = 盯全部模型行。
+	PoolPctThreshold float64
+	PoolPctModels    string
 
 	// AllowInsecureHTTP 允许 http:// 明文 webhook 发到**非回环**主机（审查 W2-C2-08）。
 	//
@@ -229,7 +249,56 @@ func newRules(cfg Config) []*rule {
 			return v, active, !active, 1, "IP-level WAF block is active"
 		},
 	})
+	if cfg.PoolPctThreshold > 0 {
+		th := cfg.PoolPctThreshold
+		var watch map[string]bool
+		if names := strings.FieldsFunc(cfg.PoolPctModels, func(r rune) bool {
+			return r == ',' || r == '，' || unicode.IsSpace(r)
+		}); len(names) > 0 {
+			watch = make(map[string]bool, len(names))
+			for _, name := range names {
+				watch[name] = true
+			}
+		}
+		rs = append(rs, &rule{
+			id: "pool_pct_high", severity: "warning",
+			sample: func(src Source) (float64, bool, bool, float64, string) {
+				ps, ok := src.(PoolPctSource)
+				if !ok {
+					return 0, false, true, th, ""
+				}
+				var top PoolPctRow
+				found := false
+				for _, row := range ps.PoolPctRows() {
+					if watch != nil && !watch[row.Model] {
+						continue
+					}
+					if !found || row.Pct > top.Pct {
+						top, found = row, true
+					}
+				}
+				if !found {
+					return 0, false, true, th, "model_limits 无匹配的额度池行"
+				}
+				return top.Pct, top.Pct >= th, top.Pct < th, th, poolPctMsg(top, th)
+			},
+		})
+	}
 	return rs
+}
+
+// poolPctMsg 文案带「受限账号数」，帮助区分推算超额与真 6004 限流。
+func poolPctMsg(r PoolPctRow, th float64) string {
+	window := "?"
+	if r.WindowSec > 0 {
+		window = fmt.Sprintf("%dh", r.WindowSec/3600)
+	}
+	msg := fmt.Sprintf("model %s pool usage %.1f%% (used %d / quota %d tokens, window %s, limited accounts %d) >= threshold %.0f%%",
+		r.Model, r.Pct*100, r.UsedTokens, r.QuotaTokens, window, r.LimitedAccounts, th*100)
+	if r.ResetAt != "" {
+		msg += ", window resets ~" + r.ResetAt
+	}
+	return msg
 }
 
 type Snapshot struct {
@@ -601,6 +670,44 @@ func sanitizeNotify(message string) string {
 	return out
 }
 
+// buildBody 生成 webhook 请求体。飞书 / Lark 群机器人只认 text 消息格式，
+// 自定义 JSON 会被拒；其它 webhook 保持原 Payload JSON（含 HMAC 签名口径）。
+func (m *Monitor) buildBody(p Payload) ([]byte, error) {
+	if isFeishuWebhook(m.cfg.WebhookURL) {
+		return json.Marshal(map[string]any{
+			"msg_type": "text",
+			"content":  map[string]string{"text": feishuText(p)},
+		})
+	}
+	return json.Marshal(p)
+}
+
+func isFeishuWebhook(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "feishu.cn" || host == "larksuite.com" {
+		return true
+	}
+	return strings.HasSuffix(host, ".feishu.cn") || strings.HasSuffix(host, ".larksuite.com")
+}
+
+func feishuText(p Payload) string {
+	head := "[" + p.Service + "] " + p.Event
+	if p.Rule != "" {
+		head += " " + p.Rule
+	}
+	if p.Severity != "" {
+		head += " (" + p.Severity + ")"
+	}
+	if p.Message == "" {
+		return head
+	}
+	return head + "\n" + p.Message
+}
+
 // post 投递一条 payload：Run 起来时走有界队列，否则同步发送。
 //
 // 为什么要分两条路（审查 W2-C2-12）：ticker 协程里同步 POST 会让一轮判定被网络
@@ -641,7 +748,7 @@ func (m *Monitor) deliver(p Payload, tag string) {
 
 // postOnce 发一次；返回错误表示「值得重试」（网络错误或 5xx）。
 func (m *Monitor) postOnce(p Payload, tag string) error {
-	body, err := json.Marshal(p)
+	body, err := m.buildBody(p)
 	if err != nil {
 		log.Printf("WARN: [alert] marshal payload rule=%s: %v", tag, err)
 		return nil
