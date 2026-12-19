@@ -2028,3 +2028,117 @@ func TestReqModelCellRealmTag(t *testing.T) {
 		t.Error("空 realm 不应被当成 cn —— 旧行会显示成错误的域")
 	}
 }
+
+// TestAppJSTokenUnitToggle 用量单位切换（52d814ae + 5e5553fa）：默认英文；
+// 点击后中英文格式化同步生效并持久化 localStorage；刷新恢复中文。
+func TestAppJSTokenUnitToggle(t *testing.T) {
+	nodeBin(t)
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function run(initUnit) {
+  const store = initUnit ? { 'wb2api.tokenUnit': initUnit } : {};
+  const listeners = {};
+  const btn = { textContent: '', addEventListener(ev, fn) { listeners[ev] = fn; } };
+  const inert = new Proxy(function () {}, {
+    get(t, k) { if (k === Symbol.toPrimitive) return () => ''; return inert; },
+    set() { return true; }, apply() { return inert; }, construct() { return inert; }, has() { return true; },
+  });
+  const ctx = {
+    location: { hash: '#usage' }, history: { replaceState() {} },
+    localStorage: {
+      getItem: k => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: k => { delete store[k]; },
+    },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    document: {
+      querySelectorAll: () => [], querySelector: () => inert,
+      getElementById: id => (id === 'btnTokenUnit' ? btn : inert),
+      addEventListener() {}, documentElement: inert, head: inert, body: inert, createElement: () => inert, cookie: '',
+    },
+    fetch: () => new Promise(() => {}), addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
+    console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, WeakMap, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
+  };
+  ctx.window = ctx; ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src + "\nthis.__api = { formatTokenCount, fmtTok, toggleTokenUnit, getStyle: () => tokenUnitStyle };", ctx, { filename: 'app.js' });
+  return { btn, listeners, store, api: ctx.__api };
+}
+const a = run(null);
+const out = { initLabel: a.btn.textContent, enFmt: a.api.formatTokenCount(187100000), enUsage: a.api.fmtTok(187100000) };
+a.listeners.click();
+out.zhLabel = a.btn.textContent;
+out.zhStore = a.store['wb2api.tokenUnit'];
+out.zhFmt = a.api.formatTokenCount(187100000);
+out.zhUsage = a.api.fmtTok(187100000);
+out.zhSmall = a.api.formatTokenCount(5000);
+const b = run('zh');
+out.restoredLabel = b.btn.textContent;
+out.restoredFmt = b.api.formatTokenCount(125000);
+process.stdout.write(JSON.stringify(out));`
+	f, err := os.CreateTemp(t.TempDir(), "token-unit-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := nodeCmd(f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("token unit toggle test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"initLabel":"单位：英文"`, `"enFmt":"187.1m"`, `"enUsage":"187.10M"`,
+		`"zhLabel":"单位：中文"`, `"zhStore":"zh"`, `"zhFmt":"1.9亿"`, `"zhUsage":"1.87亿"`,
+		`"zhSmall":"5000"`, `"restoredLabel":"单位：中文"`, `"restoredFmt":"12.5万"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("token unit 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestPanelSync20261219FeaturesUpstream 面板新功能静态回归：
+// 单位按钮/在途分式/吐字速率图/余额降采样/侧栏收起/首屏 theme 恢复。
+func TestPanelSync20261219FeaturesUpstream(t *testing.T) {
+	for _, f := range []string{"app.js", "index.html", "theme.js"} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("missing %s: %v", f, err)
+		}
+	}
+	app, _ := os.ReadFile("app.js")
+	html, _ := os.ReadFile("index.html")
+	theme, _ := os.ReadFile("theme.js")
+	a, h, th := string(app), string(html), string(theme)
+	for _, want := range []string{
+		"function inFlightCell", "in_flight_max", "function toggleTokenUnit", "zhTokenUnits",
+		"function renderUsageSpeedChart", "function decimate", "LS_NAV_COLLAPSED", "btnNavCollapse",
+		"data-kpi-act",
+	} {
+		if !strings.Contains(a, want) {
+			t.Errorf("app.js 缺少 %q", want)
+		}
+	}
+	for _, want := range []string{
+		`id="btnTokenUnit"`, `id="usSpeedChart"`, `id="btnGitHub"`, `id="btnNavCollapse"`,
+		`id="sideNav"`, `aria-controls="sideNav"`, `class="sw sw-spd"`, `speedline`, `nav-collapsed`,
+	} {
+		if !strings.Contains(h, want) {
+			t.Errorf("index.html 缺少 %q", want)
+		}
+	}
+	if !strings.Contains(th, "wb2api.navCollapsed") || !strings.Contains(th, "nav-collapsed") {
+		t.Error("theme.js 未在首屏恢复侧栏收起状态")
+	}
+	for _, bad := range []string{"transition: grid-template-columns"} {
+		if strings.Contains(h, bad) {
+			t.Errorf("index.html 不应包含 %q", bad)
+		}
+	}
+}

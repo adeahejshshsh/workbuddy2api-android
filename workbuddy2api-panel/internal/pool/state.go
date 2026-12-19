@@ -249,6 +249,7 @@ func (p *Pool) NoteError(uid string) {
 //   - 从未查到余额的账号不受影响 —— 否则新导入、还没刷过余额的号会被 0 值直接停掉；
 //   - 免费号（creditsTotal 恒 0）与「余额接口长期失败」的号不再被永久豁免保底：
 //     原先 total == 0 让整条规则短路，credits 已是 0 也照常接单，保留积分形同虚设。
+//
 // continuation=true（这个号已经在服务当前会话）时按**硬线**判，否则按软线
 // （见 reserveSoftThresholdFor）——软线只用来停新会话，避免在临界点把暖着缓存的老
 // 会话换走（上游 #102）。
@@ -966,18 +967,18 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 禁用时刻：面板据此显示「禁了多久」，与原因配对判断处置优先级。
 		DisabledAt: disabledAtRFC3339(e),
 		// 12153/网关 401 的连击进度：0 时省略（omitempty），非 0 就是「离禁用还差几次」。
-		SessionDeadFails: e.sessionDeadFails,
-		RenewDead:        e.renewDead,
-		RenewDeadKind:        e.renewDeadKind,
-		DailyCreditSpent:     e.dailySpentOn(cst.Day(now)),
-		DailyCreditLimit:     p.dailyCreditLimit,
-		DailyCreditCapped:    p.dailyCapped(e, now),
-		AccessExpires:    accessExpiry(e),
-		NeedAuth:         e.needAuth,
-		APIKey:           e.a != nil && e.a.IsAPIKey(),
-		Paused:           e.paused,
-		SuccessCount:     e.successCount,
-		ErrTotal:         e.errTotal,
+		SessionDeadFails:  e.sessionDeadFails,
+		RenewDead:         e.renewDead,
+		RenewDeadKind:     e.renewDeadKind,
+		DailyCreditSpent:  e.dailySpentOn(cst.Day(now)),
+		DailyCreditLimit:  p.dailyCreditLimit,
+		DailyCreditCapped: p.dailyCapped(e, now),
+		AccessExpires:     accessExpiry(e),
+		NeedAuth:          e.needAuth,
+		APIKey:            e.a != nil && e.a.IsAPIKey(),
+		Paused:            e.paused,
+		SuccessCount:      e.successCount,
+		ErrTotal:          e.errTotal,
 		// 读侧必须与写侧同源（报告 #2）：写侧是 cst.DayKey，读侧用宿主本地日期时，
 		// 非 CST 宿主每天有一段窗口两个日期键不一致 —— 刚签到的号显示「未签到」，
 		// 前一天的「已签」又多留 8 小时。
@@ -991,6 +992,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ConsecutiveFails: e.consecutiveFails,
 		DegradeUntil:     e.degradeUntil,
 		InFlight:         int(e.inFlight.Load()),
+		InFlightMax:      p.inFlightLimit(e),
 		BreakerFails:     e.fails,
 		BreakerUntil:     e.breakerUntil,
 	}

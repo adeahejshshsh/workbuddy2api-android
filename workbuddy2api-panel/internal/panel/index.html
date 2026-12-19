@@ -498,12 +498,15 @@ body.veil-open { overflow: hidden; }
   .uschart-hd .sw { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
   .uschart-hd .sw-p { background: var(--accent); }
   .uschart-hd .sw-c { background: var(--ok); }
-  .uschart-hd .sw-hit { background: var(--warn); }
+  .uschart-hd .sw-hit { background: color-mix(in srgb, var(--accent) 45%, #8899aa); }
+  .uschart-hd .sw-spd { background: var(--accent); }
   /* 均值是虚线参考线：色块用同色虚纹，和实线的「缓存命中率」一眼可分。 */
   .uschart-hd .sw-t { background: repeating-linear-gradient(90deg, var(--warn) 0 4px, transparent 4px 6px); }
   /* 缓存命中率曲线（右轴 0-100%）：折线 + 每个数据点一个圆点。 */
-  .uschart-body .hitline { fill: none; stroke: var(--warn); stroke-width: 1.6; }
-  .uschart-body .hitdot { fill: var(--warn); }
+  .uschart-body .hitline { fill: none; stroke: color-mix(in srgb, var(--accent) 45%, #8899aa); stroke-width: 1; opacity: .75; }
+  .uschart-body .hitdot { fill: color-mix(in srgb, var(--accent) 45%, #8899aa); opacity: .55; }
+  .uschart-body .speedline { fill: none; stroke: var(--accent); stroke-width: 1.8; opacity: .9; }
+  .uschart-body .speeddot { fill: var(--accent); opacity: .85; }
   .uschart-body { padding: 8px 10px 4px; }
   .uschart-body svg { display: block; width: 100%; height: auto; }
   .uschart-body .ax { stroke: var(--line); stroke-width: 1; }
@@ -1048,53 +1051,93 @@ body.veil-open { overflow: hidden; }
   .ml-sc-gd { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 /* <<< modellimits-css */
+
+/* 侧栏收起（桌面 ≥861px 图标栏）：移动端底栏保持原样 */
+.nav-collapse {
+  flex: none; width: 24px; height: 24px; padding: 0; display: inline-flex;
+  align-items: center; justify-content: center; border-radius: 6px;
+  background: transparent; border-color: var(--line); color: var(--ink-3);
+}
+.nav-collapse:hover:not(:disabled) { color: var(--ink); background: var(--surface-2); }
+.nav-collapse svg { width: 14px; height: 14px; transition: transform .18s ease; }
+@media (min-width: 861px) {
+  .shell { display: flex; }
+  .nav {
+    flex: 0 0 auto; width: 208px;
+    transition: width .15s ease;
+    contain: layout paint style;
+  }
+  html.nav-collapsed .nav { width: 64px; }
+  .main { flex: 1 1 0; }
+  html.nav-animating .topbar { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  html.nav-collapsed .brand { padding: 14px 8px 10px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  html.nav-collapsed .brand .name,
+  html.nav-collapsed .brand .sub { display: none; }
+  html.nav-collapsed .nav-collapse svg { transform: rotate(180deg); }
+  html.nav-collapsed .nav ul { padding: 8px 6px 12px; overflow-x: hidden; }
+  html.nav-collapsed .nav a {
+    justify-content: center; gap: 0; padding: 9px 0; font-size: 0;
+  }
+  html.nav-collapsed .nav a svg { width: 17px; height: 17px; opacity: .9; }
+  html.nav-collapsed .nav .sig { margin: 0 8px 10px; padding: 10px 0; }
+  html.nav-collapsed .nav .sig .row { justify-content: center; gap: 0; }
+  html.nav-collapsed .nav .sig .row > span:not(.pulse) { display: none; }
+}
+@media (max-width: 860px) {
+  .nav-collapse { display: none; }
+}
 </style>
 </head>
 <body>
 <div class="shell">
-  <nav class="nav">
+  <nav class="nav" id="sideNav">
     <div class="brand">
-      <div class="name">WorkBuddy2API</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div class="name">WorkBuddy2API</div>
+        <button type="button" class="nav-collapse" id="btnNavCollapse" title="收起侧栏" aria-label="收起侧栏" aria-controls="sideNav" aria-expanded="true">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M9.8 3.8 5.6 8l4.2 4.2"/></svg>
+        </button>
+      </div>
       <div class="sub" id="navSub">控制台</div>
     </div>
     <ul>
-      <li><a href="#accounts" data-view="accounts" class="on">
+      <li><a href="#accounts" data-view="accounts" class="on" title="账号池">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.6"/><path d="M2.8 13.5c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4"/></svg>
         账号池</a></li>
-      <li><a href="#usage" data-view="usage">
+      <li><a href="#usage" data-view="usage" title="用量">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 13.5h12"/><path d="M4.5 13.5V8.2M8 13.5V3.5M11.5 13.5v-3"/></svg>
         用量</a></li>
-      <li><a href="#packages" data-view="packages">
+      <li><a href="#packages" data-view="packages" title="积分构成">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.2 5.4 8 2.5l5.8 2.9v5.2L8 13.5l-5.8-2.9z"/><path d="M2.2 5.4 8 8.3l5.8-2.9M8 8.3v5.2"/></svg>
         积分构成</a></li>
-      <li><a href="#tasks" data-view="tasks">
+      <li><a href="#tasks" data-view="tasks" title="任务中心">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 2.5h10v9H8l-3 3v-3H3z"/><path d="M6 6.5h4M6 9h2.5"/></svg>
         任务中心</a></li>
-      <li><a href="#quotascan" data-view="quotascan">
+      <li><a href="#quotascan" data-view="quotascan" title="额度扫描">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 8h3l2-4 2 8 2-4h3"/></svg>
         额度扫描</a></li>
-      <li><a href="#restrict" data-view="restrict">
+      <li><a href="#restrict" data-view="restrict" title="连坐暂停">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M5.5 5.5l5 5"/></svg>
         连坐暂停</a></li>
-      <li><a href="#balhist" data-view="balhist">
+      <li><a href="#balhist" data-view="balhist" title="余额趋势">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 11.5 6 7l3 2.6L14 4.5"/><path d="M14 8.5v-4h-4"/></svg>
         余额趋势</a></li>
-      <li><a href="#models" data-view="models">
+      <li><a href="#models" data-view="models" title="模型与档位">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         模型与档位</a></li>
-      <li><a href="#modelrules" data-view="modelrules">
+      <li><a href="#modelrules" data-view="modelrules" title="模型规则">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.9 13 4v4.3c0 3-2 5.6-5 6.4-3-.8-5-3.4-5-6.4V4z"/><path d="M5.7 8.1 7.3 9.7l3-3.2"/></svg>
         模型规则</a></li>
-      <li><a href="#modellimits" data-view="modellimits">
+      <li><a href="#modellimits" data-view="modellimits" title="模型限流映射">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 5.5h11M2.5 10.5h11"/><circle cx="5.5" cy="5.5" r="1.9"/><circle cx="10.5" cy="10.5" r="1.9"/></svg>
         模型限流映射</a></li>
-      <li><a href="#agents" data-view="agents">
+      <li><a href="#agents" data-view="agents" title="客户端接入">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="4.6" r="2.1"/><path d="M3.8 13.4c0-2.2 1.9-3.6 4.2-3.6s4.2 1.4 4.2 3.6"/></svg>
         客户端接入</a></li>
-      <li><a href="#config" data-view="config">
+      <li><a href="#config" data-view="config" title="配置">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
-      <li><a href="#logs" data-view="logs">
+      <li><a href="#logs" data-view="logs" title="运行日志">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 3.5h11M2.5 8h11M2.5 12.5h7"/></svg>
         运行日志</a></li>
     </ul>
@@ -1147,6 +1190,10 @@ body.veil-open { overflow: hidden; }
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
       <button class="xs" id="btnAccStateCsv" title="导出当前筛选视图的账号状态清单（CSV，不含任何 token）">导出状态清单</button>
+      <a class="icon ghost" id="btnGitHub" href="https://github.com/misakano7545/workbuddy2api-panel"
+         target="_blank" rel="noopener noreferrer" title="GitHub 仓库" aria-label="GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.37.07.5-.16.5-.36v-1.27c-2.08.45-2.52-1-2.52-1-.34-.87-.83-1.1-.83-1.1-.68-.46.05-.45.05-.45.75.05 1.14.77 1.14.77.67 1.15 1.76.82 2.19.63.07-.49.26-.82.47-1.01-1.66-.19-3.4-.83-3.4-3.7 0-.82.29-1.49.77-2.01-.08-.19-.34-.95.07-1.98 0 0 .63-.2 2.05.77a7.1 7.1 0 0 1 3.74 0c1.42-.97 2.04-.77 2.04-.77.41 1.03.15 1.79.08 1.98.48.52.77 1.19.77 2.01 0 2.88-1.75 3.51-3.41 3.7.27.23.51.68.51 1.38v2.04c0 .2.13.44.51.36A7.5 7.5 0 0 0 8 .5z"/></svg>
+      </a>
       <button class="icon ghost" id="btnTheme" title="当前：跟随系统，点击切换（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
@@ -1191,6 +1238,7 @@ body.veil-open { overflow: hidden; }
           <button class="xs" id="btnTravelAll">旅行巡检</button>
           <button class="xs" id="btnActivityAll">活跃上报</button>
           <button class="xs" id="btnKeepaliveAll">全部保活</button>
+          <button class="xs" id="btnTokenUnit" title="切换用量数字的计量单位：英文缩写（k/m/b）或中文数量级（万/亿/万亿/亿亿）。只影响显示，不影响数据。">单位：英文</button>
         </header>
         <!-- 多选批量：只在勾选了账号时出现。作用域是勾选集合（跨筛选保留），
              与「组内批量」（按当前分组）不是一回事，文案各自写明。 -->
@@ -1416,11 +1464,22 @@ body.veil-open { overflow: hidden; }
               <span class="note" id="usChartNote">—</span>
               <span class="grow"></span>
               <span class="legend">
-                <i class="sw sw-p"></i>prompt<i class="sw sw-c"></i>completion
+                <i class="sw sw-p"></i>prompt 输入<i class="sw sw-c"></i>completion 输出
                 <span class="sep"></span><i class="sw sw-hit"></i>缓存命中率<i class="sw sw-t"></i>均值
               </span>
             </div>
             <div id="usChart" class="uschart-body"></div>
+          </div>
+        </div>
+        <div class="pad">
+          <div class="uschart">
+            <div class="uschart-hd">
+              <span class="lb">吐字速率 时序</span>
+              <span class="note" id="usSpeedNote">—</span>
+              <span class="grow"></span>
+              <span class="legend"><i class="sw sw-spd"></i>吐字速率 (tok/s)<span class="sep"></span><i class="sw sw-t"></i>均值</span>
+            </div>
+            <div id="usSpeedChart" class="uschart-body"></div>
           </div>
         </div>
       </div>
