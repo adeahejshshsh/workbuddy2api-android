@@ -148,3 +148,36 @@ func TestNarrationNudgeMarked(t *testing.T) {
 		}
 	}
 }
+
+// TestNarrationSkipsUserDeliveryTool 声明了 SendToUser 的会话跳过预告式续写并记录诊断码。
+func TestNarrationSkipsUserDeliveryTool(t *testing.T) {
+	old := rescueTrace
+	rescueTrace = true
+	defer func() { rescueTrace = old }()
+
+	sendToUserChat := `{"model":"cn:deepseek-v4.1-flash","max_tokens":8192,` +
+		`"tools":[{"type":"function","function":{"name":"SendToUser","parameters":{"type":"object"}}},` +
+		`{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],` +
+		`"messages":[{"role":"user","content":"查一下"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"c1","content":"ok"},` +
+		`{"role":"user","content":"继续"}]}`
+
+	text := strings.Repeat("我把三处改动逐行过了一遍，其中两点需要单独说明。", 8) +
+		"现在我确认完了，我将开始修改 internal/server/continue.go 里的续写闸门"
+	raw, _ := json.Marshal(text)
+	seg := `data: {"id":"p2","choices":[{"index":0,"delta":{"content":` + string(raw) + `}}]}` + "\n\n" +
+		`data: {"id":"p2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":301000,"completion_tokens":500,"total_tokens":301500}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	up, reqs := fakeContinueUpstream(t, func(int) (int, string) { return 200, segToolOnlyText })
+	r := newToolOnlyReader(t, up, sendToUserChat, seg)
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(*reqs) != 0 {
+		t.Fatalf("声明 SendToUser 的会话不应触发 narration 续写，实际 %d 次", len(*reqs))
+	}
+	if !strings.Contains(strings.Join(r.rescueWhy, " "), "narration=user_delivery_tool") {
+		t.Errorf("缺少 narration=user_delivery_tool 诊断码，实际 why=%v", r.rescueWhy)
+	}
+}
