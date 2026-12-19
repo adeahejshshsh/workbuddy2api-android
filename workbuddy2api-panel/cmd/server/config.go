@@ -754,6 +754,11 @@ type Config struct {
 		ClearTicks int `json:"clear_ticks"`
 		// SendResolve 恢复时也推一条 resolve（缺省不推，只推 alert）。
 		SendResolve bool `json:"send_resolve"`
+		// PoolPctThreshold 额度池使用率告警阈值（issue #400，model_limits 的
+		// pool.pct）；<= 0 = 关闭（默认关：pct 是推算额度，可能长时间 > 1）。
+		PoolPctThreshold float64 `json:"pool_pct_threshold"`
+		// PoolPctModels 逗号分隔模型全名（如 cn:deepseek-v4.1-flash）；空 = 全部行。
+		PoolPctModels string `json:"pool_pct_models"`
 	} `json:"alerting"`
 
 	// Watchdog 上游目录改版监控：定期对「客户端实际看到的 /v1/models」取指纹，
@@ -1241,6 +1246,14 @@ func applyEnv(c *Config) {
 			c.Alerting.MinHealthyGlobal = n
 		}
 	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.Alerting.PoolPctThreshold = f
+		}
+	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_MODELS"); v != "" {
+		c.Alerting.PoolPctModels = v
+	}
 	if v := os.Getenv("WB2A_WATCHDOG_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Watchdog.Enabled = b
@@ -1341,6 +1354,9 @@ func (c *Config) normalizeModelRoutes() error {
 }
 
 func (c *Config) normalize() error {
+	if c.Alerting.PoolPctThreshold < 0 {
+		return fmt.Errorf("alerting.pool_pct_threshold: 负值 %v 无意义（0 = 关闭）", c.Alerting.PoolPctThreshold)
+	}
 	var err error
 	// 监听面 × 密钥一致性守卫放在 listen 归一化**之后**（见本函数末尾）：
 	// 归一化会把 "7863" 补成 ":7863"，在此之前判定会把"还没补冒号"的形态当成

@@ -36,3 +36,26 @@ func (s handlerAlertSource) WAFActive() bool { return s.h.wafIP.active() }
 
 // 编译期确认适配器满足接口（改 alert.Source 时这里先红）。
 var _ alert.Source = handlerAlertSource{}
+
+// PoolPctRows 实现 alert.PoolPctSource：每模型一行的 pool.pct（推算额度）。
+func (s handlerAlertSource) PoolPctRows() []alert.PoolPctRow {
+	if s.h.cfg.ModelLimits == nil {
+		return nil
+	}
+	rows := s.h.cfg.ModelLimits.View().Rows
+	out := make([]alert.PoolPctRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, alert.PoolPctRow{
+			Model:           r.FullName,
+			Pct:             r.Pool.Pct,
+			UsedTokens:      r.Pool.UsedTokens,
+			QuotaTokens:     r.Pool.QuotaTokens,
+			WindowSec:       r.WindowSec,
+			LimitedAccounts: r.LimitedAccounts,
+			ResetAt:         r.QuotaResetAt,
+		})
+	}
+	return out
+}
+
+var _ alert.PoolPctSource = handlerAlertSource{}

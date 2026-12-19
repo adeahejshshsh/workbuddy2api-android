@@ -412,6 +412,8 @@ func main() {
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
 		// 启动补跑去重：与 state.json 同目录，重启多次只在当天补一轮。
 		RunStampFile: filepath.Join(filepath.Dir(cfg.StateFile), "task-runs.json"),
+		// 积分到期提醒去重记账：与 state.json 同目录，重启不重发当天已发过的。
+		CreditReminderFile: filepath.Join(filepath.Dir(cfg.StateFile), "credit-reminders.json"),
 	})
 	// 扫描周期：0 = 关闭（开关关着时也不启动）。热改走同一入口。
 	if cfg.Pool.QuotaScanEnabled {
@@ -778,7 +780,11 @@ func main() {
 		ForTicks:         cfg.Alerting.ForTicks,
 		ClearTicks:       cfg.Alerting.ClearTicks,
 		SendResolve:      cfg.Alerting.SendResolve,
+		PoolPctThreshold: cfg.Alerting.PoolPctThreshold,
+		PoolPctModels:    cfg.Alerting.PoolPctModels,
 	}, h.AlertSource())
+	// 积分到期提醒复用同一条 webhook（未启用告警时这里不注入，只剩进程日志）。
+	sch.SetNotifier(alertMon.Notify)
 	go alertMon.Run(ctx)
 	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
 	// 都从这里出，不再要求运维盯面板。
